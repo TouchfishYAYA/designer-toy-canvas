@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>分离模型工作台</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- 全屏 3D 视口 -->
+      <div id="viewport"></div>
+
+      <!-- 顶栏：状态与创作旅程 -->
+      <header id="topbar">
+        <div class="topbar-left">
+          <div class="logo-mark"></div>
+          <div class="topbar-title">
+            <h1>分离模型</h1>
+            <span id="phase-copy" class="topbar-sub">投一张图，拆出你的模型</span>
+          </div>
+          <button id="key-badge" class="chip-btn" title="设置 Tripo API Key">…</button>
+        </div>
+        <nav id="phase-rail" aria-label="创作旅程">
+          <span data-phase-node="create"><i>1</i>创造</span>
+          <span data-phase-node="explore"><i>2</i>分离</span>
+          <span data-phase-node="finish"><i>3</i>完成</span>
+        </nav>
+        <div class="topbar-right">
+          <button id="export-btn" class="primary" disabled hidden>导出模型</button>
+        </div>
+      </header>
+
+      <!-- 使用指南入口（林间木牌） -->
+      <button id="guide-btn" title="打开「分离模型」使用指南">
+        <span>使用指南</span>
+      </button>
+
+      <!-- 语义标签条（分割完成后显示） -->
+      <div id="labels-bar" hidden>
+        <button id="mask-thumb-btn" title="查看分割 mask 示意图"><img id="mask-thumb" alt="mask" /></button>
+        <div id="label-chips"></div>
+      </div>
+
+      <!-- 空状态：创作投放门 -->
+      <div id="upload-card">
+        <p class="card-kicker">开始一场创作</p>
+        <h2>把灵感变成可拆的模型</h2>
+        <label id="dropzone" for="file-input">
+          <div class="drop-icon"></div>
+          <b>投放一张参考图</b>
+          <span>点击或拖入图片</span>
+          <img id="drop-preview" alt="" hidden />
+        </label>
+        <input id="file-input" type="file" accept=".png,.jpg,.jpeg,.webp" hidden />
+        <div id="quick-choices" role="radiogroup" aria-label="模型质量">
+          <button type="button" data-quality="low"><b>快速低模</b><small>适合游戏与 Web</small></button>
+          <button type="button" data-quality="high" class="active"><b>精细高模</b><small>适合展示与制作</small></button>
+        </div>
+        <button id="start-btn" class="primary big" disabled>开始创造</button>
+        <div class="upload-secondary">
+          <button id="open-creation-settings" class="text-btn" type="button">创作设置</button>
+          <button id="open-mask-upload" class="text-btn" type="button">我有分割图</button>
+        </div>
+        <div id="creation-settings" hidden>
+          <input id="hint-input" type="text" placeholder="添加拆分描述（可选）" />
+          <details id="advanced">
+            <summary>高级控制</summary>
+            <label id="granularity-row" class="row"><span>分割粒度</span>
+              <select id="granularity">
+                <option value="coarse">少而大</option>
+                <option value="medium" selected>均衡</option>
+                <option value="fine">多而细</option>
+              </select>
+            </label>
+            <p id="mask-mode-hint" class="hint" hidden>
+              分割图会决定部件边界，粒度不再参与。
+            </p>
+            <label class="row"><span>面数上限</span>
+              <input id="face-limit" type="number" min="1000" max="1500000" step="1000" value="100000" />
+            </label>
+            <p id="face-limit-hint" class="hint">H 系列：1,000–1,500,000。</p>
+            <label class="row check">
+              <input id="initial-texture" type="checkbox" />
+              <span>分割完成后生成贴图</span>
+            </label>
+            <div id="initial-texture-options" hidden>
+              <label class="row"><span>贴图质量</span>
+                <select id="initial-texture-quality">
+                  <option value="standard">标准</option>
+                  <option value="detailed" selected>高质量</option>
+                </select>
+              </label>
+              <label class="row check">
+                <input id="initial-texture-pbr" type="checkbox" checked />
+                <span>生成 PBR 材质</span>
+              </label>
+            </div>
+          </details>
+        </div>
+        <div id="mask-upload" hidden>
+          <label id="mask-dropzone" for="mask-file-input">
+            <b>投放分割图</b>
+            <span>它将引导部件边界</span>
+            <img id="mask-input-preview" alt="分割图预览" hidden />
+          </label>
+          <button id="mask-file-clear" class="icon-btn" type="button" title="移除分割图" hidden>×</button>
+        </div>
+        <input id="mask-file-input" type="file" accept=".png,.jpg,.jpeg,.webp" hidden />
+      </div>
+
+      <!-- 底部操作条 -->
+      <div id="action-bar" hidden>
+        <button id="complete-btn" class="primary big" hidden>补全模型</button>
+        <button id="finish-btn" class="primary big" hidden>导出你的模型</button>
+        <div id="view-tools" hidden>
+          <label class="slider-wrap">分离
+            <input id="explode" type="range" min="0" max="100" value="0" />
+            <span id="explode-val">0%</span>
+          </label>
+        </div>
+        <button id="refine-btn" class="ghost">调整拆分</button>
+        <button id="view-btn" class="ghost">查看</button>
+      </div>
+      <div id="refine-pop" class="pop" hidden>
+        <h3>调整拆分</h3>
+        <p class="hint">说说你希望哪些部件分开。</p>
+        <div class="quick-refine-actions">
+          <button id="mask-chat-btn" class="primary">对话调 Mask</button>
+          <button id="resegment-btn" class="ghost">重新分割</button>
+        </div>
+      </div>
+      <div id="view-pop" class="pop" hidden>
+        <h3>查看模型</h3>
+        <div class="quick-refine-actions">
+          <button id="wire-btn" class="ghost">网格线</button>
+          <button id="grid-btn" class="ghost">辅助网格</button>
+          <button id="lighting-btn" class="ghost active">环境光</button>
+          <button id="recolor-btn" class="ghost" hidden>随机换色</button>
+          <button id="smart-uv-btn" class="ghost" hidden title="对照 uv_test：POST /mesh/uv 重展 UV">智能 UV</button>
+          <button id="uv-preview-btn" class="ghost" hidden>查看 UV 布局</button>
+          <button id="texture-btn" class="ghost" hidden>生成贴图</button>
+          <button id="reset-btn" class="ghost">重置视角</button>
+        </div>
+      </div>
+
+      <!-- 对话调 Mask 面板 -->
+      <aside id="mask-chat-panel" hidden>
+        <div class="mask-chat-head">
+          <b>对话调 Mask</b>
+          <button id="mask-chat-close" class="icon-btn" title="关闭">×</button>
+        </div>
+        <p class="hint">用文字描述部件划分，AI 按描述生成分割 Mask；满意后用它重新分拆当前模型。</p>
+        <div id="mask-chat-msgs"></div>
+        <div class="mask-chat-input row">
+          <input id="mask-chat-input" type="text" placeholder="如：把表盘、指针、星星装饰分开" />
+          <button id="mask-chat-send" class="primary small">发送</button>
+        </div>
+        <button id="mask-chat-apply" class="primary big" disabled>用此 Mask 重新分割</button>
+      </aside>
+
+      <!-- 部件浮卡（点击部件出现） -->
+      <aside id="part-card" hidden>
+        <div class="part-head">
+          <span id="part-swatch" class="swatch"></span>
+          <b id="part-name"></b>
+          <button id="part-close" class="icon-btn" title="关闭">×</button>
+        </div>
+        <div id="part-meta" class="part-meta"></div>
+        <div class="part-actions">
+          <button id="isolate-btn" class="ghost small">隔离查看</button>
+          <button id="retry-btn" class="ghost small" hidden>重补此部件</button>
+        </div>
+      </aside>
+
+      <!-- HDRI 环境光调节 -->
+      <div id="lighting-pop" class="pop" hidden>
+        <h3>HDRI 环境光</h3>
+        <label class="row check">
+          <input id="hdri-enabled" type="checkbox" checked />
+          <span>启用 HDRI 光照与反射</span>
+        </label>
+        <label class="control-row"><span>强度</span>
+          <input id="hdri-intensity" type="range" min="0" max="300" value="100" />
+          <output id="hdri-intensity-val">100%</output>
+        </label>
+        <label class="control-row"><span>旋转</span>
+          <input id="hdri-rotation" type="range" min="-180" max="180" value="0" />
+          <output id="hdri-rotation-val">0°</output>
+        </label>
+        <label class="control-row"><span>曝光</span>
+          <input id="hdri-exposure" type="range" min="30" max="200" value="100" />
+          <output id="hdri-exposure-val">100%</output>
+        </label>
+        <p class="hint">仅影响当前 3D 预览，不会写入导出模型。</p>
+      </div>
+
+      <!-- 重新分割弹层 -->
+      <div id="resegment-pop" class="pop" hidden>
+        <h3>重新智能分割</h3>
+        <p class="hint">换提示词或粒度，对同一基模重新分割（不重新建模）。</p>
+        <input id="reseg-hint" type="text" placeholder="提示词（可选）" />
+        <label class="row"><span>粒度</span>
+          <select id="reseg-granularity">
+            <option value="coarse">coarse · 少而大</option>
+            <option value="medium" selected>medium · 默认</option>
+            <option value="fine">fine · 多而细</option>
+          </select>
+        </label>
+        <div class="row buttons">
+          <button id="reseg-cancel" class="ghost small">取消</button>
+          <button id="reseg-confirm" class="primary small">重新分割</button>
+        </div>
+      </div>
+
+      <!-- 生成贴图弹层 -->
+      <div id="texture-pop" class="pop" hidden>
+        <h3>生成贴图</h3>
+        <label class="row"><span>贴图质量</span>
+          <select id="texture-quality">
+            <option value="standard" selected>标准</option>
+            <option value="detailed">高质量 · 更细腻</option>
+          </select>
+        </label>
+        <label class="row check">
+          <input id="texture-pbr" type="checkbox" checked />
+          <span>输出 PBR 材质（金属度 / 粗糙度贴图）</span>
+        </label>
+        <p class="hint">以原始输入图为参考上色。已补全则贴到补全结果，否则直接贴到分割结果。</p>
+        <div class="row buttons">
+          <button id="texture-cancel" class="ghost small">取消</button>
+          <button id="texture-confirm" class="primary small">生成</button>
+        </div>
+      </div>
+
+      <!-- 导出弹层 -->
+      <div id="export-pop" class="pop" hidden>
+        <h3>导出模型</h3>
+        <label class="row"><span>形态</span>
+          <select id="export-form">
+            <option value="combined" selected>多部件组合（推荐）</option>
+            <option value="merged">单个合并模型</option>
+            <option value="single">单个部件（当前选中）</option>
+            <option value="parts">全部部件打包 zip</option>
+          </select>
+        </label>
+        <label class="row"><span>格式</span>
+          <select id="export-format">
+            <option value="glb" selected>GLB（推荐，顶点色完整）</option>
+            <option value="obj">OBJ（顶点色为扩展格式）</option>
+            <option value="fbx">FBX（需本机 Blender 保色）</option>
+          </select>
+        </label>
+        <p id="export-note" class="hint">导出使用装配位姿与当前视口颜色；分离位移不会写入文件。</p>
+        <a id="textured-download" class="ghost btn-link" hidden>下载贴图模型 GLB</a>
+        <div class="row buttons">
+          <button id="export-cancel" class="ghost small">取消</button>
+          <button id="export-confirm" class="primary small">下载</button>
+        </div>
+      </div>
+
+      <!-- 进度覆盖层 -->
+      <div id="progress-overlay" hidden>
+        <div class="progress-card">
+          <div class="forge-orb"><div class="spinner"></div></div>
+          <div class="bar"><div id="progress-fill"></div></div>
+          <span id="progress-message">处理中…</span>
+          <p id="progress-error" class="error" hidden></p>
+          <button id="progress-action" class="primary small" type="button" hidden>下一步</button>
+        </div>
+      </div>
+
+      <!-- mask 放大 -->
+      <div id="mask-overlay" hidden>
+        <img id="mask-full" alt="分割 mask" />
+        <div class="row buttons">
+          <a id="mask-download" class="ghost btn-link" download="mask.png">导出 PNG</a>
+          <button id="mask-close" class="ghost">关闭</button>
+        </div>
+      </div>
+
+      <!-- 使用指南 -->
+      <div id="guide-overlay" hidden>
+        <div class="guide-card">
+          <header class="guide-head">
+            <div>
+              <h2>五步拆出可用的模型部件</h2>
+              <p class="hint">
+                开始前先点左上角徽标填 Tripo API Key，显示「Tripo 已连接」即可。
+              </p>
+            </div>
+            <button id="guide-close" class="icon-btn" title="关闭">×</button>
+          </header>
+
+          <div class="guide-body">
+            <ol class="guide-steps">
+              <li>
+                <b>上传图片，拆分模型</b>
+                <p>
+                  上传参考原图，选高模／低模与面数上限。已有彩色分割图时可一并上传，
+                  系统会按图执行 v2 网格分割；没有则运行智能分割。
+                  等几分钟出模型并自动拆成部件，拖「分离」滑杆把部件推开，点任意部件单独查看。
+                </p>
+              </li>
+              <li>
+                <b>对话调整拆分图片</b>
+                <p>
+                  拆得不合心意，点「对话调 Mask」，用一句话说清要怎么分，
+                  面板里会给出新的分割示意图；满意后点「用此 Mask 重新分割」。
+                  只想换粗细，用「重新分割」改粒度更快。
+                </p>
+              </li>
+              <li>
+                <b>补全模型</b>
+                <p>
+                  点「补全模型」把部件切口补成闭合实体，同时给每个部件上顶点色。
+                  个别部件不满意，点开它用「重补此部件」单独重来。
+                </p>
+              </li>
+              <li>
+                <b>生成贴图</b>
+                <p>
+                  点「生成贴图」，以你上传的原图为参考给模型上色，可选 PBR 与贴图质量。
+                  也可以在开始时就勾选「分割完成后生成贴图」，让它自动跑。
+                </p>
+              </li>
+              <li>
+                <b>导出模型</b>
+                <p>
+                  点右上角「导出模型」，选形态（合并整体／单个部件／部件组合）
+                  和格式（GLB／OBJ／FBX），确认下载。
+                </p>
+              </li>
+            </ol>
+
+            <section class="guide-tips">
+              <h3>三个要点</h3>
+              <ul>
+                <li>图片<b>单主体、背景干净</b>，拆得最准。</li>
+                <li>顶点色在<b>补全之后</b>才出现；没补全也能导出，但部件切口是敞开的。</li>
+                <li>导出优先选 <b>GLB</b>，颜色和贴图都不会丢；FBX 需要本机装 Blender。</li>
+              </ul>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <!-- API Key / 网络设置 -->
+      <div id="settings-overlay" hidden>
+        <div class="settings-card">
+          <h2>连接设置</h2>
+          <p class="hint">
+            密钥保存在本机 .env。在
+            <a href="https://platform.tripo3d.ai/api-keys" target="_blank" rel="noreferrer">Tripo 控制台</a>
+            创建 API Key。
+          </p>
+          <label class="row"><span>API Key</span></label>
+          <input id="api-key-input" type="password" placeholder="tsk_..." autocomplete="off" />
+          <label class="row"><span>本机代理（可选）</span></label>
+          <input id="proxy-input" type="text" placeholder="http://127.0.0.1:7890" autocomplete="off" />
+          <p class="hint">连不上 Tripo 时填写 Clash 等代理地址，留空则用系统代理或直连。</p>
+          <p id="settings-status" class="hint"></p>
+          <div class="row buttons">
+            <button id="settings-close" class="ghost small">关闭</button>
+            <button id="settings-save" class="primary small">保存并验证</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

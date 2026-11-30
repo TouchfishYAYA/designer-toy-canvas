@@ -1,0 +1,993 @@
+import "./style.css";
+import {
+  completeProject,
+  createProject,
+  exportAndDownload,
+  getProject,
+  getSettings,
+  maskCandidateUrl,
+  maskChat,
+  maskUrl,
+  modelUrl,
+  recolorProject,
+  resegmentProject,
+  retryParts,
+  saveApiKey,
+  saveProxy,
+  segmentWithMask,
+  subscribeProject,
+  smartUvProject,
+  textureProject,
+  texturedModelUrl,
+  uvPreviewUrl,
+  type PartInfo,
+  type ProjectSnapshot,
+  type SegmentRound,
+} from "./api";
+import { Viewer } from "./Viewer";
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T =>
+  document.getElementById(id) as T;
+
+const viewer = new Viewer($("viewport"));
+
+const fileInput = $<HTMLInputElement>("file-input");
+const dropzone = $("dropzone");
+const dropPreview = $<HTMLImageElement>("drop-preview");
+const maskFileInput = $<HTMLInputElement>("mask-file-input");
+const maskDropzone = $("mask-dropzone");
+const maskInputPreview = $<HTMLImageElement>("mask-input-preview");
+const maskFileClear = $<HTMLButtonElement>("mask-file-clear");
+const hintInput = $<HTMLInputElement>("hint-input");
+const granularity = $<HTMLSelectElement>("granularity");
+const granularityRow = $("granularity-row");
+const maskModeHint = $("mask-mode-hint");
+const faceLimit = $<HTMLInputElement>("face-limit");
+const faceLimitHint = $("face-limit-hint");
+const qualityToggle = $("quick-choices");
+const initialTexture = $<HTMLInputElement>("initial-texture");
+const initialTextureOptions = $("initial-texture-options");
+const initialTextureQuality = $<HTMLSelectElement>("initial-texture-quality");
+const initialTexturePbr = $<HTMLInputElement>("initial-texture-pbr");
+const startBtn = $<HTMLButtonElement>("start-btn");
+const creationSettings = $("creation-settings");
+const maskUpload = $("mask-upload");
+const uploadCard = $("upload-card");
+const actionBar = $("action-bar");
+const completeBtn = $<HTMLButtonElement>("complete-btn");
+const finishBtn = $<HTMLButtonElement>("finish-btn");
+const viewTools = $("view-tools");
+const explodeSlider = $<HTMLInputElement>("explode");
+const explodeVal = $("explode-val");
+const recolorBtn = $<HTMLButtonElement>("recolor-btn");
+const textureBtn = $<HTMLButtonElement>("texture-btn");
+const smartUvBtn = $<HTMLButtonElement>("smart-uv-btn");
+const uvPreviewBtn = $<HTMLButtonElement>("uv-preview-btn");
+const gridBtn = $<HTMLButtonElement>("grid-btn");
+const wireBtn = $<HTMLButtonElement>("wire-btn");
+const lightingBtn = $<HTMLButtonElement>("lighting-btn");
+const resetBtn = $<HTMLButtonElement>("reset-btn");
+const resegmentBtn = $<HTMLButtonElement>("resegment-btn");
+const exportBtn = $<HTMLButtonElement>("export-btn");
+const phaseCopy = $("phase-copy");
+const labelsBar = $("labels-bar");
+const labelChips = $("label-chips");
+const maskThumb = $<HTMLImageElement>("mask-thumb");
+const partCard = $("part-card");
+const partName = $("part-name");
+const partMeta = $("part-meta");
+const partSwatch = $("part-swatch");
+const isolateBtn = $<HTMLButtonElement>("isolate-btn");
+const retryBtn = $<HTMLButtonElement>("retry-btn");
+const progressOverlay = $("progress-overlay");
+const progressFill = $("progress-fill");
+const progressMessage = $("progress-message");
+const progressError = $("progress-error");
+const progressAction = $<HTMLButtonElement>("progress-action");
+
+let projectId: string | null = null;
+let snapshot: ProjectSnapshot | null = null;
+let unsubscribe: (() => void) | null = null;
+let sourceFile: File | null = null;
+let maskFile: File | null = null;
+let loadedKey: string | null = null;
+let recolorNonce = 0;
+let selectedPart: string | null = null;
+let hasKey = false;
+let hasOpenAI = false;
+
+type WorkbenchPhase = "create" | "forging" | "explore" | "finish";
+
+function derivePhase(snap: ProjectSnapshot | null): WorkbenchPhase {
+  if (!snap) return "create";
+  if (snap.status === "running" && !snap.active_round) return "forging";
+  if (snap.active_revision) return "finish";
+  return snap.active_round ? "explore" : "create";
+}
+
+function renderPhase(phase: WorkbenchPhase): void {
+  document.documentElement.dataset.phase = phase;
+  const nodePhase = phase === "forging" ? "create" : phase;
+  for (const node of document.querySelectorAll<HTMLElement>("[data-phase-node]")) {
+    const order = ["create", "explore", "finish"];
+    const index = order.indexOf(node.dataset.phaseNode ?? "");
+    const activeIndex = order.indexOf(nodePhase);
+    node.classList.toggle("active", node.dataset.phaseNode === nodePhase);
+    node.classList.toggle("done", index < activeIndex);
+  }
+  phaseCopy.textContent = {
+    create: "投一张图，拆出你的模型",
+    forging: "正在把灵感铸造成模型",
+    explore: "拖动模型，查看每一个部件",
+    finish: "你的资产已准备就绪",
+  }[phase];
+}
+
+function toast(message: string): void {
+  progressError.textContent = message;
+  progressError.hidden = false;
+  progressOverlay.hidden = false;
+  progressOverlay.classList.add("pill");
+  setTimeout(() => {
+    if (snapshot?.status !== "running") {
+      progressOverlay.hidden = true;
+      progressOverlay.classList.remove("pill");
+    }
+    progressError.hidden = true;
+  }, 4200);
+}
+
+function toggleActionPop(target: HTMLElement): void {
+  const shouldOpen = target.hidden;
+  for (const pop of document.querySelectorAll<HTMLElement>(".pop")) pop.hidden = true;
+  target.hidden = !shouldOpen;
+}
+
+const refinePop = $("refine-pop");
+const viewPop = $("view-pop");
+
+$<HTMLButtonElement>("refine-btn").addEventListener("click", () => {
+  toggleActionPop(refinePop);
+});
+$<HTMLButtonElement>("view-btn").addEventListener("click", () => {
+  toggleActionPop(viewPop);
+});
+
+async function perform(action: () => Promise<void>): Promise<void> {
+  try {
+    await action();
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error));
+  }
+}
+
+// ---------------- 状态渲染 ----------------
+
+function activeRound(snap: ProjectSnapshot): SegmentRound | null {
+  return snap.rounds.find((round) => round.name === snap.active_round) ?? null;
+}
+
+function currentParts(snap: ProjectSnapshot): PartInfo[] {
+  const round = activeRound(snap);
+  if (!round) return [];
+  if (snap.active_revision) {
+    const revision = round.revisions.find((rev) => rev.name === snap.active_revision);
+    if (revision) return revision.parts;
+  }
+  return round.parts;
+}
+
+function renderLabels(snap: ProjectSnapshot): void {
+  const round = activeRound(snap);
+  if (!round) {
+    labelsBar.hidden = true;
+    return;
+  }
+  labelsBar.hidden = false;
+  maskThumb.src = round.mask_image && projectId ? maskUrl(projectId) : "";
+  ($("mask-thumb-btn") as HTMLButtonElement).hidden = !round.mask_image;
+  labelChips.innerHTML = "";
+  const labels = (round.prompt ?? "")
+    .split(",")
+    .map((label) => label.trim())
+    .filter(Boolean);
+  const partNames = new Set(currentParts(snap).map((part) => part.name));
+  for (const label of labels) {
+    const chip = document.createElement("button");
+    chip.className = "label-chip";
+    chip.textContent = label;
+    const normalized = label.replace(/\s+/g, "_");
+    const target = partNames.has(normalized)
+      ? normalized
+      : partNames.has(label)
+        ? label
+        : null;
+    chip.classList.toggle("linked", target !== null);
+    chip.addEventListener("click", () => {
+      if (target) selectPart(target === selectedPart ? null : target);
+    });
+    labelChips.appendChild(chip);
+  }
+}
+
+function renderPartCard(): void {
+  if (!snapshot || !selectedPart) {
+    partCard.hidden = true;
+    return;
+  }
+  const info = currentParts(snapshot).find((part) => part.name === selectedPart);
+  if (!info) {
+    partCard.hidden = true;
+    return;
+  }
+  partCard.hidden = false;
+  partName.textContent = info.name;
+  partMeta.textContent = `${info.vertices.toLocaleString()} 顶点 · ${info.faces.toLocaleString()} 面`;
+  const color = info.color;
+  partSwatch.style.background = color
+    ? `rgb(${color[0]}, ${color[1]}, ${color[2]})`
+    : "rgb(128, 128, 128)";
+  retryBtn.hidden = !snapshot.active_revision;
+  for (const chip of labelChips.querySelectorAll(".label-chip")) {
+    chip.classList.toggle(
+      "active",
+      chip.textContent?.replace(/\s+/g, "_") === selectedPart || chip.textContent === selectedPart,
+    );
+  }
+}
+
+function selectPart(name: string | null): void {
+  selectedPart = name;
+  viewer.select(name);
+  renderPartCard();
+}
+
+viewer.onSelect = (name) => {
+  selectedPart = name;
+  renderPartCard();
+};
+
+viewer.onExplodeChanged = (t) => {
+  explodeSlider.value = String(Math.round(t * 100));
+  explodeVal.textContent = `${Math.round(t * 100)}%`;
+};
+
+function friendlyFailure(raw: string | null | undefined): {
+  title: string;
+  detail: string;
+  action: "network" | "dismiss" | null;
+  actionLabel: string;
+} {
+  const text = (raw ?? "未知错误").trim();
+  if (/ConnectTimeout|ConnectError|无法连接 Tripo|主域名不可达/i.test(text)) {
+    return {
+      title: "连不上 Tripo",
+      detail: "网络到 Tripo 不通。打开代理或填写本机代理地址后再试。",
+      action: "network",
+      actionLabel: "检查网络",
+    };
+  }
+  if (/Invalid API key|密钥/i.test(text)) {
+    return {
+      title: "API Key 无效",
+      detail: "请在左上角重新填写对应站点的 Tripo Key。",
+      action: "network",
+      actionLabel: "更新密钥",
+    };
+  }
+  // 只保留首句，避免长异常盖住视口。
+  const short = text.split(/[（(]/)[0].trim().slice(0, 120) || "任务失败";
+  return { title: "任务失败", detail: short, action: "dismiss", actionLabel: "知道了" };
+}
+
+function renderProgress(snap: ProjectSnapshot): void {
+  // 已有可看的模型时收成小胶囊，避免全屏遮罩把工作台压暗。
+  const compact = Boolean(snap.active_round || snap.status === "failed");
+  if (snap.status === "running") {
+    progressOverlay.hidden = false;
+    progressOverlay.classList.toggle("pill", compact);
+    progressFill.style.width = `${snap.progress}%`;
+    const stageLabel: Record<string, string> = {
+      upload: "正在读取灵感",
+      generate: "正在铸造形体",
+      segment: "正在解锁部件",
+      mask: "正在绘制拆分图",
+      complete: "正在补全模型",
+      texture: "正在赋予材质",
+      uv: "正在重展 UV",
+    };
+    progressMessage.textContent = `${stageLabel[snap.stage] ?? snap.message ?? "处理中"} · ${snap.progress}%`;
+    progressError.hidden = true;
+    progressAction.hidden = true;
+  } else if (snap.status === "failed") {
+    // Mask 失败已在对话流里给出错误气泡与重试，不再重复弹全局提示。
+    const inChat = snap.mask_chat?.messages?.some((m) => m.role === "error");
+    progressOverlay.hidden = Boolean(inChat && compact);
+    progressOverlay.classList.toggle("pill", compact);
+    const fail = friendlyFailure(snap.error);
+    progressMessage.textContent = fail.title;
+    progressError.textContent = fail.detail;
+    progressError.hidden = false;
+    if (fail.action) {
+      progressAction.hidden = false;
+      progressAction.textContent = fail.actionLabel;
+      progressAction.onclick = () => {
+        progressOverlay.hidden = true;
+        if (fail.action === "network") openSettings();
+      };
+    } else {
+      progressAction.hidden = true;
+    }
+  } else {
+    progressOverlay.hidden = true;
+    progressAction.hidden = true;
+  }
+}
+
+async function renderState(snap: ProjectSnapshot): Promise<void> {
+  snapshot = snap;
+  uploadCard.hidden = true;
+  const phase = derivePhase(snap);
+  renderPhase(phase);
+  renderProgress(snap);
+  renderMaskChat(snap);
+
+  const completed = Boolean(snap.active_revision);
+  // 分割完成即可导出；未补全的部件带开口、无顶点色，由弹层文案提示。
+  exportBtn.disabled = !snap.active_round;
+  exportBtn.hidden = !snap.active_round;
+
+  // 还没有任何分割成果时只留进度/错误提示；已有成果则即使本轮失败也照常展示模型。
+  if (!snap.active_round) {
+    uploadCard.hidden = snap.status !== "failed";
+    actionBar.hidden = true;
+    renderLabels(snap);
+    return;
+  }
+
+  const round = activeRound(snap);
+  const revision = round?.revisions.find((rev) => rev.name === snap.active_revision);
+  // 补全后看修订的贴图；未补全时看分割轮次自身的贴图
+  const textured = Boolean(revision ? revision.textured_glb : round?.textured_glb);
+  const key = completed
+    ? `rev:${snap.active_round}:${snap.active_revision}:${recolorNonce}:${textured ? "tex" : ""}`
+    : `round:${snap.active_round}:${textured ? "tex" : ""}`;
+  if (key !== loadedKey && projectId) {
+    loadedKey = key;
+    selectPart(null);
+    // 已生成贴图时展示贴图模型，否则展示顶点色装配结果
+    await viewer.load(
+      textured ? texturedModelUrl(projectId) : modelUrl(projectId),
+      false,
+      true,
+    );
+  }
+
+  renderLabels(snap);
+  const busy = snap.status === "running";
+  actionBar.hidden = false;
+  completeBtn.hidden = completed;
+  completeBtn.disabled = busy;
+  finishBtn.hidden = !completed;
+  finishBtn.disabled = busy;
+  viewTools.hidden = false;
+  recolorBtn.hidden = !completed || textured; // 贴图视图下顶点色不可见，隐藏换色
+  textureBtn.hidden = false; // 分割完成即可贴图，不必等补全
+  textureBtn.disabled = busy;
+  textureBtn.textContent = textured ? "重新贴图" : "生成贴图";
+  const uvTarget = revision ?? round;
+  const hasUv = Boolean(uvTarget?.smart_uv_glb);
+  const hasUvPreview = Boolean(uvTarget?.uv_render);
+  smartUvBtn.hidden = false;
+  smartUvBtn.disabled = busy;
+  smartUvBtn.textContent = hasUv ? "重新展 UV" : "智能 UV";
+  uvPreviewBtn.hidden = !hasUvPreview;
+  uvPreviewBtn.disabled = busy;
+  resegmentBtn.disabled = busy;
+  maskChatBtn.disabled = busy;
+  renderPartCard();
+}
+
+function receiveSnapshot(snap: ProjectSnapshot): void {
+  void renderState(snap);
+}
+
+function openProject(id: string): void {
+  projectId = id;
+  history.replaceState(null, "", `?project=${encodeURIComponent(id)}`);
+  maskChatKey = "";
+  maskChatMsgs.innerHTML = "";
+  maskChatPanel.hidden = true;
+  unsubscribe?.();
+  unsubscribe = subscribeProject(id, receiveSnapshot, () => {
+    progressMessage.textContent = "状态连接正在重连…";
+  });
+}
+
+// ---------------- 上传与开始 ----------------
+
+function syncUploadMode(): void {
+  startBtn.disabled = !sourceFile;
+  const guided = Boolean(maskFile);
+  hintInput.hidden = guided;
+  hintInput.disabled = guided;
+  granularityRow.hidden = guided;
+  granularity.disabled = guided;
+  maskModeHint.hidden = !guided;
+  maskFileClear.hidden = !guided;
+  startBtn.textContent = guided ? "按分割图开始创造" : "开始创造";
+}
+
+fileInput.addEventListener("change", () => {
+  sourceFile = fileInput.files?.[0] ?? null;
+  if (sourceFile) {
+    dropPreview.src = URL.createObjectURL(sourceFile);
+    dropPreview.hidden = false;
+    dropzone.classList.add("has-file");
+  }
+  syncUploadMode();
+});
+
+dropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dropzone.classList.add("dragging");
+});
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragging"));
+dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("dragging");
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new Event("change"));
+  }
+});
+
+function useMaskFile(file: File | null): void {
+  maskFile = file;
+  if (file) {
+    maskInputPreview.src = URL.createObjectURL(file);
+    maskInputPreview.hidden = false;
+    maskDropzone.classList.add("has-file");
+  } else {
+    maskFileInput.value = "";
+    maskInputPreview.removeAttribute("src");
+    maskInputPreview.hidden = true;
+    maskDropzone.classList.remove("has-file");
+  }
+  syncUploadMode();
+}
+
+maskFileInput.addEventListener("change", () => {
+  useMaskFile(maskFileInput.files?.[0] ?? null);
+});
+
+maskDropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  maskDropzone.classList.add("dragging");
+});
+maskDropzone.addEventListener("dragleave", () => maskDropzone.classList.remove("dragging"));
+maskDropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  maskDropzone.classList.remove("dragging");
+  const file = e.dataTransfer?.files?.[0];
+  if (file) useMaskFile(file);
+});
+maskFileClear.addEventListener("click", () => useMaskFile(null));
+
+let modelQuality: "high" | "low" = "high";
+const faceLimits = { high: 100000, low: 10000 };
+
+function syncFaceLimit(): void {
+  const low = modelQuality === "low";
+  faceLimit.min = low ? "50" : "1000";
+  faceLimit.max = low ? "20000" : "1500000";
+  faceLimit.step = low ? "50" : "1000";
+  faceLimit.value = String(faceLimits[modelQuality]);
+  faceLimitHint.textContent = low
+    ? "P 系列 face_limit：50–20000，面数越低拓扑越干净但细节越少。"
+    : "H 系列 face_limit：1,000–1,500,000；游戏资产推荐 50,000–100,000。";
+}
+
+faceLimit.addEventListener("input", () => {
+  faceLimits[modelQuality] = Number(faceLimit.value);
+});
+
+initialTexture.addEventListener("change", () => {
+  initialTextureOptions.hidden = !initialTexture.checked;
+});
+
+qualityToggle.addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-quality]");
+  if (!btn) return;
+  faceLimits[modelQuality] = Number(faceLimit.value);
+  modelQuality = btn.dataset.quality as "high" | "low";
+  for (const b of qualityToggle.querySelectorAll("button")) {
+    b.classList.toggle("active", b === btn);
+  }
+  syncFaceLimit();
+});
+
+syncFaceLimit();
+
+$("open-creation-settings").addEventListener("click", () => {
+  creationSettings.hidden = !creationSettings.hidden;
+});
+$("open-mask-upload").addEventListener("click", () => {
+  maskUpload.hidden = !maskUpload.hidden;
+  if (!maskUpload.hidden) maskFileInput.click();
+});
+
+startBtn.addEventListener("click", () => void perform(async () => {
+  if (!sourceFile) return;
+  await refreshSettings();
+  if (!hasKey) {
+    openSettings();
+    return;
+  }
+  startBtn.disabled = true;
+  const id = await createProject(sourceFile, {
+    hint: hintInput.value.trim() || undefined,
+    granularity: granularity.value,
+    quality: modelQuality,
+    faceLimit: Number(faceLimit.value),
+    maskImage: maskFile ?? undefined,
+    generateTexture: initialTexture.checked,
+    texturePbr: initialTexturePbr.checked,
+    textureQuality: initialTextureQuality.value as "standard" | "detailed",
+  });
+  openProject(id);
+  receiveSnapshot(await getProject(id));
+}));
+
+// ---------------- 补全 / 重补 / 换色 ----------------
+
+completeBtn.addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  completeBtn.disabled = true;
+  await completeProject(projectId);
+}));
+
+finishBtn.addEventListener("click", () => exportBtn.click());
+
+retryBtn.addEventListener("click", () => void perform(async () => {
+  if (!projectId || !selectedPart) return;
+  await retryParts(projectId, [selectedPart]);
+  partCard.hidden = true;
+}));
+
+recolorBtn.addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  recolorBtn.disabled = true;
+  try {
+    await recolorProject(projectId);
+    recolorNonce += 1;
+    loadedKey = snapshot?.active_revision
+      ? `rev:${snapshot.active_round}:${snapshot.active_revision}:${recolorNonce}`
+      : loadedKey;
+    await viewer.load(modelUrl(projectId), true, false);
+    if (selectedPart) viewer.select(selectedPart);
+  } finally {
+    recolorBtn.disabled = false;
+  }
+}));
+
+// ---------------- 视图工具 ----------------
+
+explodeSlider.addEventListener("input", () => {
+  const t = Number(explodeSlider.value) / 100;
+  viewer.setExplode(t);
+  explodeVal.textContent = `${explodeSlider.value}%`;
+});
+
+resetBtn.addEventListener("click", () => {
+  viewer.reset();
+  isolateBtn.textContent = "隔离查看";
+});
+
+gridBtn.addEventListener("click", () => {
+  const visible = !viewer.gridVisible;
+  viewer.setGridVisible(visible);
+  gridBtn.classList.toggle("active", visible);
+});
+
+wireBtn.addEventListener("click", () => {
+  const on = !viewer.wireframe;
+  viewer.setWireframe(on);
+  wireBtn.classList.toggle("active", on);
+});
+
+const lightingPop = $("lighting-pop");
+const hdriEnabled = $<HTMLInputElement>("hdri-enabled");
+const hdriIntensity = $<HTMLInputElement>("hdri-intensity");
+const hdriRotation = $<HTMLInputElement>("hdri-rotation");
+const hdriExposure = $<HTMLInputElement>("hdri-exposure");
+
+lightingBtn.addEventListener("click", () => {
+  toggleActionPop(lightingPop);
+});
+
+hdriEnabled.addEventListener("change", () => {
+  viewer.setHdriEnabled(hdriEnabled.checked);
+  lightingBtn.classList.toggle("active", hdriEnabled.checked);
+});
+
+hdriIntensity.addEventListener("input", () => {
+  const value = Number(hdriIntensity.value);
+  viewer.setHdriIntensity(value / 100);
+  $("hdri-intensity-val").textContent = `${value}%`;
+});
+
+hdriRotation.addEventListener("input", () => {
+  const degrees = Number(hdriRotation.value);
+  viewer.setHdriRotation(degrees * Math.PI / 180);
+  $("hdri-rotation-val").textContent = `${degrees}°`;
+});
+
+hdriExposure.addEventListener("input", () => {
+  const value = Number(hdriExposure.value);
+  viewer.setExposure(value / 100);
+  $("hdri-exposure-val").textContent = `${value}%`;
+});
+
+const texturePop = $("texture-pop");
+const textureQuality = $<HTMLSelectElement>("texture-quality");
+const texturePbr = $<HTMLInputElement>("texture-pbr");
+
+smartUvBtn.addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  viewPop.hidden = true;
+  smartUvBtn.disabled = true;
+  await smartUvProject(projectId);
+}));
+
+uvPreviewBtn.addEventListener("click", () => {
+  if (!projectId) return;
+  viewPop.hidden = true;
+  openMaskOverlay(uvPreviewUrl(projectId), `${projectId.slice(0, 8)}_uv.webp`);
+});
+
+textureBtn.addEventListener("click", () => {
+  toggleActionPop(texturePop);
+});
+
+$("texture-cancel").addEventListener("click", () => {
+  texturePop.hidden = true;
+});
+
+$("texture-confirm").addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  texturePop.hidden = true;
+  textureBtn.disabled = true;
+  await textureProject(projectId, {
+    pbr: texturePbr.checked,
+    quality: textureQuality.value,
+  });
+}));
+
+isolateBtn.addEventListener("click", () => {
+  if (!selectedPart) return;
+  const isolated = viewer.isolate(selectedPart);
+  isolateBtn.textContent = isolated ? "退出隔离" : "隔离查看";
+});
+
+$("part-close").addEventListener("click", () => selectPart(null));
+
+// ---------------- 对话调 Mask ----------------
+
+const maskChatBtn = $<HTMLButtonElement>("mask-chat-btn");
+const maskChatPanel = $("mask-chat-panel");
+const maskChatMsgs = $("mask-chat-msgs");
+const maskChatInput = $<HTMLInputElement>("mask-chat-input");
+const maskChatSend = $<HTMLButtonElement>("mask-chat-send");
+const maskChatApply = $<HTMLButtonElement>("mask-chat-apply");
+let maskChatKey = "";
+
+maskChatBtn.addEventListener("click", () => {
+  if (!hasOpenAI) {
+    toast("对话调 Mask 需要先在 .env 配置 OPENAI_API_KEY");
+    return;
+  }
+  refinePop.hidden = true;
+  maskChatPanel.hidden = !maskChatPanel.hidden;
+  if (!maskChatPanel.hidden) maskChatInput.focus();
+});
+$("mask-chat-close").addEventListener("click", () => {
+  maskChatPanel.hidden = true;
+});
+
+function renderMaskChat(snap: ProjectSnapshot): void {
+  const chat = snap.mask_chat;
+  const running = snap.status === "running";
+  const generating = running && snap.stage === "mask";
+  maskChatSend.disabled = running;
+  maskChatApply.disabled = running || !chat?.candidates;
+  if (!projectId) return;
+  // 生成中/刚失败时强制展开面板，否则占位气泡与错误重试按钮会被藏起来。
+  if (generating || chat?.messages?.some((m) => m.role === "error")) {
+    maskChatPanel.hidden = false;
+  }
+  const messages = chat?.messages ?? [];
+  // 生成中的进度文案也参与 key，占位气泡才能跟着阶段刷新。
+  const key = generating
+    ? `gen:${messages.length}:${snap.message}:${snap.progress}`
+    : `${messages.length}:${chat?.candidates ?? 0}`;
+  if (key === maskChatKey) return;
+  maskChatKey = key;
+  maskChatMsgs.innerHTML = "";
+  for (const msg of messages) {
+    const bubble = document.createElement("div");
+    bubble.className = `mask-msg ${msg.role}`;
+    const text = document.createElement("p");
+    text.textContent = msg.text;
+    bubble.appendChild(text);
+    if (msg.candidate) {
+      const img = document.createElement("img");
+      img.src = maskCandidateUrl(projectId, msg.candidate);
+      img.alt = `Mask 第 ${msg.candidate} 版`;
+      img.title = "点击放大";
+      // 图片高度要等加载完才确定，否则先滚到底会把最新一版 Mask 挤到可视区外。
+      img.addEventListener("load", () => {
+        maskChatMsgs.scrollTop = maskChatMsgs.scrollHeight;
+      });
+      img.addEventListener("click", () => {
+        openMaskOverlay(img.src, `mask_candidate_${msg.candidate}.png`);
+      });
+      bubble.appendChild(img);
+    }
+    if (msg.role === "error" && msg.retry) {
+      const retryText = msg.retry;
+      const retry = document.createElement("button");
+      retry.className = "mask-retry";
+      retry.textContent = "重试";
+      retry.addEventListener("click", () => void perform(async () => {
+        if (!projectId) return;
+        retry.disabled = true;
+        await maskChat(projectId, retryText, true);
+      }));
+      bubble.appendChild(retry);
+    }
+    maskChatMsgs.appendChild(bubble);
+  }
+  if (generating) {
+    const bubble = document.createElement("div");
+    bubble.className = "mask-msg assistant pending";
+    const text = document.createElement("p");
+    text.textContent = `${snap.message || "生成中"} · ${snap.progress}%`;
+    bubble.appendChild(text);
+    maskChatMsgs.appendChild(bubble);
+  }
+  maskChatMsgs.scrollTop = maskChatMsgs.scrollHeight;
+}
+
+maskChatSend.addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  const message = maskChatInput.value.trim();
+  if (!message) return;
+  maskChatInput.value = "";
+  maskChatSend.disabled = true;
+  await maskChat(projectId, message);
+}));
+
+maskChatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !maskChatSend.disabled) maskChatSend.click();
+});
+
+maskChatApply.addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  maskChatApply.disabled = true;
+  await segmentWithMask(projectId);
+}));
+
+// ---------------- 重新分割 ----------------
+
+const resegPop = $("resegment-pop");
+
+resegmentBtn.addEventListener("click", () => {
+  const round = snapshot ? activeRound(snapshot) : null;
+  $<HTMLInputElement>("reseg-hint").value = round?.hint ?? "";
+  $<HTMLSelectElement>("reseg-granularity").value = round?.granularity ?? "medium";
+  toggleActionPop(resegPop);
+});
+
+$("reseg-cancel").addEventListener("click", () => {
+  resegPop.hidden = true;
+});
+
+$("reseg-confirm").addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  resegPop.hidden = true;
+  await resegmentProject(projectId, {
+    hint: $<HTMLInputElement>("reseg-hint").value.trim() || undefined,
+    granularity: $<HTMLSelectElement>("reseg-granularity").value,
+  });
+}));
+
+// ---------------- 导出模型 ----------------
+
+const exportPop = $("export-pop");
+const exportForm = $<HTMLSelectElement>("export-form");
+const exportNote = $("export-note");
+
+exportBtn.addEventListener("click", () => {
+  toggleActionPop(exportPop);
+  syncExportNote();
+  // 已生成贴图时提供贴图 GLB 直接下载
+  const round = snapshot ? activeRound(snapshot) : null;
+  const revision = round?.revisions.find((rev) => rev.name === snapshot?.active_revision);
+  const textured = revision ? revision.textured_glb : round?.textured_glb;
+  const link = $<HTMLAnchorElement>("textured-download");
+  link.hidden = !textured;
+  if (textured && projectId) link.href = texturedModelUrl(projectId);
+});
+
+exportForm.addEventListener("change", syncExportNote);
+
+function syncExportNote(): void {
+  if (exportForm.value === "single" && !selectedPart) {
+    exportNote.textContent = "请先在视口中点击选择一个部件";
+    return;
+  }
+  const target =
+    exportForm.value === "single"
+      ? `将导出当前选中部件：${selectedPart}。`
+      : "导出使用装配位姿与当前视口颜色；分离位移不会写入文件。";
+  exportNote.textContent = snapshot?.active_revision
+    ? target
+    : `${target}当前尚未补全：部件在切口处是敞开的，也没有顶点色。`;
+}
+
+$("export-cancel").addEventListener("click", () => {
+  exportPop.hidden = true;
+});
+
+$("export-confirm").addEventListener("click", () => void perform(async () => {
+  if (!projectId) return;
+  const form = exportForm.value;
+  if (form === "single" && !selectedPart) {
+    syncExportNote();
+    return;
+  }
+  const confirmBtn = $<HTMLButtonElement>("export-confirm");
+  confirmBtn.disabled = true;
+  confirmBtn.textContent = "导出中…";
+  try {
+    const warning = await exportAndDownload(
+      projectId,
+      form,
+      $<HTMLSelectElement>("export-format").value,
+      form === "single" ? selectedPart ?? undefined : undefined,
+    );
+    exportPop.hidden = true;
+    if (warning) toast(warning);
+  } finally {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "下载";
+  }
+}));
+
+// ---------------- mask 放大 / 导出 PNG ----------------
+
+/** 打开 Mask 大图；同步导出链接的地址与文件名。 */
+function openMaskOverlay(src: string, filename: string): void {
+  $<HTMLImageElement>("mask-full").src = src;
+  const link = $<HTMLAnchorElement>("mask-download");
+  link.href = src;
+  link.setAttribute("download", filename);
+  $("mask-overlay").hidden = false;
+}
+
+$("mask-thumb-btn").addEventListener("click", () => {
+  if (!projectId) return;
+  openMaskOverlay(maskUrl(projectId), `${projectId.slice(0, 8)}_mask.png`);
+});
+$("mask-close").addEventListener("click", () => {
+  $("mask-overlay").hidden = true;
+});
+
+// ---------------- 使用指南 ----------------
+
+const guideOverlay = $("guide-overlay");
+
+function setGuideOpen(open: boolean): void {
+  guideOverlay.hidden = !open;
+  if (open) guideOverlay.querySelector(".guide-body")?.scrollTo(0, 0);
+}
+
+$("guide-btn").addEventListener("click", () => setGuideOpen(true));
+$("guide-close").addEventListener("click", () => setGuideOpen(false));
+guideOverlay.addEventListener("click", (e) => {
+  if (e.target === guideOverlay) setGuideOpen(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !guideOverlay.hidden) setGuideOpen(false);
+});
+
+// ---------------- API Key 设置 ----------------
+
+const settingsOverlay = $("settings-overlay");
+const keyBadge = $<HTMLButtonElement>("key-badge");
+const settingsStatus = $("settings-status");
+const proxyInput = $<HTMLInputElement>("proxy-input");
+
+async function refreshSettings(): Promise<void> {
+  try {
+    const settings = await getSettings();
+    hasKey = settings.has_key || settings.mock;
+    hasOpenAI = settings.openai_ready || settings.mock;
+    maskChatBtn.title = hasOpenAI
+      ? "OpenAI 对话理解 + Tripo banana_pro 生成 Mask"
+      : "需在 .env 配置 OPENAI_API_KEY";
+    keyBadge.textContent = settings.mock
+      ? "本地演示模式"
+      : settings.has_key
+        ? "Tripo 已连接"
+        : "设置 API Key";
+    keyBadge.classList.toggle("ok", hasKey);
+    proxyInput.value = settings.proxy ?? "";
+    proxyInput.placeholder = settings.proxy_effective
+      ? `当前生效：${settings.proxy_effective}`
+      : "http://127.0.0.1:7890";
+  } catch {
+    keyBadge.textContent = "后端未连接";
+    keyBadge.classList.remove("ok");
+    hasKey = false;
+    hasOpenAI = false;
+  }
+}
+
+function openSettings(): void {
+  settingsOverlay.hidden = false;
+  settingsStatus.textContent = "";
+  void refreshSettings();
+  $<HTMLInputElement>("api-key-input").focus();
+}
+
+keyBadge.addEventListener("click", openSettings);
+$("settings-close").addEventListener("click", () => {
+  settingsOverlay.hidden = true;
+});
+$("settings-save").addEventListener("click", () => void (async () => {
+  const input = $<HTMLInputElement>("api-key-input");
+  settingsStatus.textContent = "验证中…";
+  try {
+    await saveProxy(proxyInput.value.trim());
+    if (input.value.trim()) {
+      const result = await saveApiKey(input.value.trim());
+      settingsStatus.textContent = result.has_key
+        ? `已保存${result.balance != null ? ` · 余额 ${result.balance.toFixed(2)}` : ""}`
+        : "已清除密钥";
+      input.value = "";
+    } else {
+      settingsStatus.textContent = "代理已保存";
+    }
+    await refreshSettings();
+    if (hasKey) setTimeout(() => (settingsOverlay.hidden = true), 900);
+  } catch (error) {
+    settingsStatus.textContent = error instanceof Error ? error.message : String(error);
+  }
+})());
+
+// ---------------- 启动 ----------------
+
+void (async () => {
+  renderPhase("create");
+  await refreshSettings();
+  const existing = new URLSearchParams(location.search).get("project");
+  if (existing) {
+    try {
+      const snap = await getProject(existing);
+      // 失败且无任何分割成果的项目已无内容可恢复，重开只会显示一条过期错误
+      if (snap.status === "failed" && !snap.active_round) {
+        history.replaceState(null, "", location.pathname);
+        return;
+      }
+      openProject(existing);
+      receiveSnapshot(snap);
+    } catch {
+      history.replaceState(null, "", location.pathname);
+    }
+  }
+})();

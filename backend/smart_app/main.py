@@ -1,0 +1,952 @@
+"""智能分割服务（FastAPI）：显式建模 → 智能分割 → 补全/贴图 → 导出。
+
+启动: uvicorn backend.smart_app.main:app --port 8000
+流程：POST /api/projects（图 + 可选 hint/granularity/quality）
+    quality=high/low：分别用 H/P 系列 image-to-model 控制面数，再 seg_type=model 分割
+  → 不满意 POST /resegment（seg_type=model 重分割，基模不重建）
+  → POST /complete（mesh/complete + 随机顶点色）
+  → POST /retry（单件重补，颜色沿用 seed）→ /recolor → /export。
+"""
+from __future__ import annotations
+
+import json
+import queue
+import random
+import threading
+from dataclasses import asdict
+from pathlib import Path
+
+from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from core import config, exporters, mesh_ops
+from core.errors import ExportError, TripoError
+from core.pipeline_smart import (
+    DEFAULT_HIGH_FACE_LIMIT,
+    HIGH_FACE_LIMIT_MAX,
+    HIGH_FACE_LIMIT_MIN,
+    LOW_FACE_LIMIT_MAX,
+    LOW_FACE_LIMIT_MIN,
+    GRANULARITIES,
+    MODEL_QUALITIES,
+    TEXTURE_QUALITIES,
+    PipelineOptions,
+    SegmentRoundResult,
+    make_client,
+    run_complete_all,
+    run_mask_generate,
+    run_mask_segment_round,
+    run_recomplete_part,
+    run_reference_mask_segment_round,
+    run_smart_segment_round,
+    run_smart_uv,
+    run_texture,
+)
+
+from .jobstore import PROJECTS, Project
+
+app = FastAPI(title="smart-segment")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+class SegmentRequest(BaseModel):
+    hint: str | None = None
+    granularity: str = "medium"
+
+
+class RecolorRequest(BaseModel):
+    seed: int | None = None
+
+
+class ExportRequest(BaseModel):
+    form: str
+    format: str
+    part_name: str | None = None
+
+
+class RetryRequest(BaseModel):
+    part_names: list[str]
+
+
+class MaskChatRequest(BaseModel):
+    message: str
+    retry: bool = False
+
+
+class TextureRequest(BaseModel):
+    pbr: bool = True
+    texture_quality: str = "standard"
+
+
+class SmartUvRequest(BaseModel):
+    bake: bool | None = None
+
+
+# ---------------- 辅助 ----------------
+
+
+def _project(project_id: str) -> Project:
+    project = PROJECTS.get(project_id)
+    if project is None:
+        raise HTTPException(404, "项目不存在")
+    return project
+
+
+def _check_image(upload: UploadFile) -> str:
+    suffix = Path(upload.filename or "image.png").suffix.lower()
+    if suffix not in ALLOWED_IMAGE_SUFFIXES:
+        raise HTTPException(400, f"不支持的图片格式 {suffix}，请用 PNG/JPG/WebP")
+    return suffix
+
+
+def _check_key() -> None:
+    if not config.TRIPO_MOCK and not config.TRIPO_API_KEY:
+        raise HTTPException(400, "未配置 Tripo API Key，请点击左上角徽标设置后再开始")
+
+
+def _check_granularity(granularity: str) -> None:
+    if granularity not in GRANULARITIES:
+        raise HTTPException(400, f"无效粒度: {granularity}（可选 {', '.join(GRANULARITIES)}）")
+
+
+def _check_quality(quality: str) -> None:
+    if quality not in MODEL_QUALITIES:
+        raise HTTPException(
+            400, f"无效模型质量: {quality}（可选 {', '.join(MODEL_QUALITIES)}）"
+        )
+
+
+def _check_face_limit(quality: str, face_limit: int) -> None:
+    limits = (
+        (LOW_FACE_LIMIT_MIN, LOW_FACE_LIMIT_MAX)
+        if quality == "low"
+        else (HIGH_FACE_LIMIT_MIN, HIGH_FACE_LIMIT_MAX)
+    )
+    if not limits[0] <= face_limit <= limits[1]:
+        raise HTTPException(
+            400, f"无效面数: {face_limit}（{quality} 可选 {limits[0]}–{limits[1]}）"
+        )
+
+
+def _check_texture_quality(texture_quality: str) -> None:
+    if texture_quality not in TEXTURE_QUALITIES:
+        raise HTTPException(
+            400,
+            f"无效贴图质量: {texture_quality}（可选 {', '.join(TEXTURE_QUALITIES)}）",
+        )
+
+
+def _round(data: dict, round_name: str) -> dict:
+    for item in data.get("rounds", []):
+        if item.get("name") == round_name:
+            return item
+    raise HTTPException(404, "分割轮次不存在")
+
+
+def _active_round(data: dict) -> dict:
+    if not data.get("active_round"):
+        raise HTTPException(409, "尚未完成智能分割")
+    return _round(data, data["active_round"])
+
+
+def _segment_result(project: Project, round_name: str) -> SegmentRoundResult:
+    item = dict(_round(project.snapshot(), round_name))
+    item["round_name"] = item.pop("name")
+    keys = SegmentRoundResult.__dataclass_fields__.keys()
+    return SegmentRoundResult(**{key: item[key] for key in keys})
+
+
+def _progress(project: Project):
+    return lambda stage, pct, message: project.update(
+        status="running", stage=stage, progress=pct, message=message, error=None
+    )
+
+
+def _fail(project: Project, exc: Exception) -> None:
+    project.update(
+        status="failed",
+        error=f"{type(exc).__name__}: {exc}",
+        message="失败",
+    )
+
+
+def _save_round(project: Project, result: SegmentRoundResult, message: str) -> None:
+    """把新分割轮次写入项目快照（rounds 追加 + 激活 + 状态复位）。"""
+    item = asdict(result)
+    item["name"] = item.pop("round_name")
+
+    def save(data):
+        manifest = json.loads(
+            (project.workdir / "manifest.json").read_text(encoding="utf-8")
+        )
+        data["generation"] = manifest.get("generation")
+        data["mask_chat"] = manifest.get("mask_chat")
+        data["rounds"].append({**item, "revisions": []})
+        data["active_round"] = item["name"]
+        data["active_revision"] = None
+        data.update(
+            status="success",
+            stage="segmented",
+            progress=100,
+            message=message,
+            error=None,
+            credits=float(manifest.get("credits", 0.0)),
+        )
+
+    project.mutate(save)
+
+
+def _run_preferred_texture(project: Project) -> None:
+    """几何版本变化后，按项目保存的贴图偏好生成与当前网格匹配的贴图。"""
+    texture = project.snapshot().get("texture_settings") or {}
+    if texture.get("enabled"):
+        _run_texture(
+            project,
+            bool(texture.get("pbr", True)),
+            str(texture.get("quality", "detailed")),
+        )
+
+
+def _run_segment(project: Project, image_path: Path | None, options: PipelineOptions) -> None:
+    try:
+        result = run_smart_segment_round(
+            project.workdir, options, _progress(project), image_path=image_path
+        )
+        _save_round(project, result, "智能分割完成")
+        _run_preferred_texture(project)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+def _run_mask_segment(project: Project) -> None:
+    try:
+        result = run_mask_segment_round(project.workdir, _progress(project))
+        _save_round(project, result, "按 Mask 分割完成")
+        _run_preferred_texture(project)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+def _run_reference_mask_segment(
+    project: Project,
+    image_path: Path,
+    mask_path: Path,
+    options: PipelineOptions,
+) -> None:
+    """参考原图建模后，直接用用户上传的分割图执行 v2 网格分割。"""
+    try:
+        result = run_reference_mask_segment_round(
+            project.workdir,
+            image_path,
+            mask_path,
+            options,
+            _progress(project),
+        )
+        _save_round(project, result, "按上传的分割图完成网格分割")
+        _run_preferred_texture(project)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+def _run_mask_chat(
+    project: Project, message: str, prior_stage: str | None, retry: bool = False
+) -> None:
+    """生成 Mask 候选；结束后恢复原 stage，避免主视图状态回退。
+
+    失败时把错误作为一条消息写进对话流（带原指令供「重试」），而不是只弹一次 toast。
+    """
+    try:
+        result = run_mask_generate(
+            project.workdir, message, _progress(project), retry=retry
+        )
+
+        def save(data):
+            data["mask_chat"] = result["chat"]
+            data.update(
+                status="success",
+                stage=prior_stage or "segmented",
+                progress=100,
+                message="Mask 已生成，请在对话框查看",
+                error=None,
+                credits=float(data.get("credits", 0)) + result["credits"],
+            )
+
+        project.mutate(save)
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+
+        def save_fail(data):
+            chat = data.get("mask_chat") or {
+                "messages": [],
+                "candidates": 0,
+                "credits": 0.0,
+            }
+            # 只保留最新一条错误气泡；旧的失败指令已持久化，会随下次生成一并生效。
+            chat["messages"] = [
+                m for m in chat.get("messages", []) if m.get("role") != "error"
+            ]
+            chat["messages"].append(
+                {"role": "error", "text": detail, "retry": message}
+            )
+            data["mask_chat"] = chat
+            data.update(
+                status="failed",
+                stage=prior_stage or data.get("stage"),
+                message="Mask 生成失败",
+                error=detail,
+            )
+
+        project.mutate(save_fail)
+
+
+def _run_completion(project: Project, round_name: str, part_names: list[str] | None) -> None:
+    try:
+        segmented = _segment_result(project, round_name)
+        # 工作台的「补全模型」及单部件重补统一走 quick_cap。
+        options = PipelineOptions(completion_mode="quick_cap")
+        if part_names is None:
+            result = run_complete_all(segmented, options, _progress(project))
+        else:
+            result = run_recomplete_part(segmented, part_names, options, _progress(project))
+        manifest = json.loads((project.workdir / "manifest.json").read_text(encoding="utf-8"))
+        manifest_round = next(
+            item for item in manifest["segment_rounds"] if item["name"] == round_name
+        )
+        revision = dict(manifest_round["revisions"][-1])
+
+        def save(data):
+            target = _round(data, round_name)
+            target["revisions"].append(revision)
+            data.update(
+                status="success",
+                stage="completed",
+                progress=100,
+                message="补全完成，已生成部件顶点色",
+                error=None,
+                active_round=round_name,
+                active_revision=revision["name"],
+                credits=result.credits,
+            )
+
+        project.mutate(save)
+        # 补全改变了网格与切口，旧 UV/贴图不能复用，必须对新 revision 重新贴图。
+        _run_preferred_texture(project)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+def _run_texture(project: Project, pbr: bool, texture_quality: str) -> None:
+    try:
+        result = run_texture(
+            project.workdir,
+            _progress(project),
+            pbr=pbr,
+            texture_quality=texture_quality,
+        )
+
+        def save(data):
+            target = _round(data, result["round"])
+            if result["revision"] is None:
+                # 未补全时贴图挂在分割轮次上
+                target["textured_glb"] = result["textured_glb"]
+            for rev in target.get("revisions", []):
+                if rev.get("name") == result["revision"]:
+                    rev["textured_glb"] = result["textured_glb"]
+            data.update(
+                status="success",
+                stage="textured",
+                progress=100,
+                message="贴图已生成",
+                error=None,
+                credits=float(data.get("credits", 0.0)) + result["credits"],
+            )
+
+        project.mutate(save)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+# ---------------- 项目与分割 ----------------
+
+
+@app.post("/api/projects", status_code=202)
+async def create_project(
+    image: UploadFile,
+    mask_image: UploadFile | None = None,
+    name: str | None = Form(None),
+    hint: str | None = Form(None),
+    granularity: str = Form("medium"),
+    quality: str = Form("high"),
+    face_limit: int = Form(DEFAULT_HIGH_FACE_LIMIT),
+    generate_texture: bool = Form(False),
+    texture_pbr: bool = Form(True),
+    texture_quality: str = Form("detailed"),
+):
+    """创建项目：参考图建模后，走智能分割或上传 Mask 引导的 v2 网格分割。"""
+    _check_key()
+    _check_granularity(granularity)
+    _check_quality(quality)
+    _check_face_limit(quality, face_limit)
+    _check_texture_quality(texture_quality)
+    suffix = _check_image(image)
+    mask_suffix = _check_image(mask_image) if mask_image is not None else None
+    project = PROJECTS.create(name)
+    image_path = project.workdir / f"input{suffix}"
+    image_path.write_bytes(await image.read())
+    mask_path = None
+    if mask_image is not None and mask_suffix is not None:
+        mask_path = project.workdir / f"input_mask{mask_suffix}"
+        mask_path.write_bytes(await mask_image.read())
+    project.update(
+        input_mode="reference_mask" if mask_path else "smart",
+        texture_settings={
+            "enabled": generate_texture,
+            "pbr": texture_pbr,
+            "quality": texture_quality,
+        }
+    )
+    options = PipelineOptions(
+        granularity=granularity,
+        hint=(hint or "").strip() or None,
+        model_quality=quality,
+        face_limit=face_limit,
+    )
+    target = _run_reference_mask_segment if mask_path else _run_segment
+    args = (
+        (project, image_path, mask_path, options)
+        if mask_path
+        else (project, image_path, options)
+    )
+    threading.Thread(target=target, args=args, daemon=True).start()
+    return {"project_id": project.id}
+
+
+@app.post("/api/projects/{project_id}/resegment", status_code=202)
+def resegment_project(project_id: str, req: SegmentRequest):
+    """重新智能分割：换提示词/粒度，对同一基模 seg_type=model 重分割。"""
+    _check_key()
+    _check_granularity(req.granularity)
+    project = _project(project_id)
+    if project.snapshot().get("generation") is None:
+        raise HTTPException(409, "基模尚未生成")
+    options = PipelineOptions(
+        granularity=req.granularity, hint=(req.hint or "").strip() or None
+    )
+    threading.Thread(target=_run_segment, args=(project, None, options), daemon=True).start()
+    return {"project_id": project.id, "status": "running"}
+
+
+@app.post("/api/projects/{project_id}/mask-chat", status_code=202)
+def mask_chat(project_id: str, req: MaskChatRequest):
+    """OpenAI 视觉对话整理标签，再由 Tripo banana_pro 生成 Mask 候选。"""
+    _check_key()
+    if not (config.OPENAI_API_KEY or config.TRIPO_MOCK):
+        raise HTTPException(
+            409,
+            "尚未配置 OpenAI 官方 API：请在 .env 设置 OPENAI_API_KEY",
+        )
+    project = _project(project_id)
+    snap = project.snapshot()
+    if snap.get("generation") is None:
+        raise HTTPException(409, "基模尚未生成，请先完成首轮智能分割")
+    if snap.get("status") == "running":
+        raise HTTPException(409, "有任务正在运行，请稍候")
+    message = (req.message or "").strip()
+    if not message:
+        raise HTTPException(422, "对话内容不能为空")
+    pending_chat = snap.get("mask_chat") or {
+        "messages": [],
+        "candidates": 0,
+        "credits": 0.0,
+    }
+    # 开始新一轮生成时清掉旧错误气泡；重试同一条指令时不重复追加用户消息。
+    pending_chat["messages"] = [
+        m for m in pending_chat.get("messages", []) if m.get("role") != "error"
+    ]
+    last_user = next(
+        (m for m in reversed(pending_chat["messages"]) if m.get("role") == "user"),
+        None,
+    )
+    if not (req.retry and last_user and last_user.get("text") == message):
+        pending_chat["messages"] = [
+            *pending_chat["messages"],
+            {"role": "user", "text": message},
+        ]
+    project.update(
+        status="running",
+        stage="mask",
+        progress=0,
+        message="对话式分割处理中",
+        error=None,
+        mask_chat=pending_chat,
+    )
+    threading.Thread(
+        target=_run_mask_chat,
+        args=(project, message, snap.get("stage"), req.retry),
+        daemon=True,
+    ).start()
+    return {"status": "running"}
+
+
+@app.get("/api/projects/{project_id}/mask-candidate/{index}")
+def mask_candidate(project_id: str, index: int):
+    """第 index 版 Mask 候选图。"""
+    project = _project(project_id)
+    path = project.workdir / "mask_chat" / f"candidate_{index:03d}.png"
+    if not path.is_file():
+        raise HTTPException(404, "Mask 候选不存在")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.post("/api/projects/{project_id}/segment-with-mask", status_code=202)
+def segment_with_mask(project_id: str):
+    """用最新 Mask 候选作 ref_image，网格分割当前基模（新轮次）。"""
+    _check_key()
+    project = _project(project_id)
+    snap = project.snapshot()
+    if snap.get("generation") is None:
+        raise HTTPException(409, "基模尚未生成")
+    if not (snap.get("mask_chat") or {}).get("candidates"):
+        raise HTTPException(409, "尚未生成 Mask 候选，请先在对话框中描述部件划分")
+    if snap.get("status") == "running":
+        raise HTTPException(409, "有任务正在运行，请稍候")
+    project.update(
+        status="running",
+        stage="segment",
+        progress=0,
+        message="准备按 Mask 重新分割",
+        error=None,
+    )
+    threading.Thread(target=_run_mask_segment, args=(project,), daemon=True).start()
+    return {"status": "running"}
+
+
+@app.get("/api/projects/{project_id}")
+def get_project(project_id: str):
+    return _project(project_id).snapshot()
+
+
+@app.get("/api/projects/{project_id}/events")
+def project_events(project_id: str):
+    project = _project(project_id)
+
+    def stream():
+        subscriber = project.subscribe()
+        try:
+            yield f"data: {json.dumps(project.snapshot(), ensure_ascii=False)}\n\n"
+            while True:
+                try:
+                    yield f"data: {json.dumps(subscriber.get(timeout=15), ensure_ascii=False)}\n\n"
+                except queue.Empty:
+                    yield ": ping\n\n"
+        finally:
+            project.unsubscribe(subscriber)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _current_geometry(project: Project, snap: dict) -> Path:
+    """当前视图对应的几何：已补全取着色 viewer.glb，否则取当前分割轮次（中性）。"""
+    if snap.get("active_revision"):
+        path = project.workdir / "viewer.glb"
+        if path.is_file():
+            return path
+    if snap.get("active_round"):
+        round_data = _round(snap, snap["active_round"])
+        path = Path(round_data.get("viewer_glb") or round_data["segment_glb"])
+        if path.is_file():
+            return path
+    raise HTTPException(409, "模型尚未就绪")
+
+
+@app.get("/api/projects/{project_id}/model")
+def project_model(project_id: str):
+    project = _project(project_id)
+    path = _current_geometry(project, project.snapshot())
+    return FileResponse(path, media_type="model/gltf-binary")
+
+
+@app.get("/api/projects/{project_id}/mask")
+def project_mask(project_id: str):
+    """当前分割轮次的 mask 示意图。"""
+    snap = _project(project_id).snapshot()
+    path = Path(_active_round(snap).get("mask_image") or "")
+    if not path.is_file():
+        raise HTTPException(404, "mask 不可用")
+    return FileResponse(path)
+
+
+# ---------------- 补全与重补 ----------------
+
+
+@app.post("/api/projects/{project_id}/complete", status_code=202)
+def complete_project(project_id: str):
+    project = _project(project_id)
+    snap = project.snapshot()
+    round_name = _active_round(snap)["name"]
+    threading.Thread(
+        target=_run_completion, args=(project, round_name, None), daemon=True
+    ).start()
+    return {"status": "running"}
+
+
+@app.post("/api/projects/{project_id}/retry", status_code=202)
+def retry_parts(project_id: str, req: RetryRequest):
+    project = _project(project_id)
+    names = list(dict.fromkeys(req.part_names))
+    if not names:
+        raise HTTPException(422, "part_names 至少需要一个部件名")
+    snap = project.snapshot()
+    target = _active_round(snap)
+    known = {part["name"] for part in target.get("parts", [])}
+    if unknown := set(names) - known:
+        raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
+    if not target.get("revisions"):
+        raise HTTPException(409, "请先执行智能补全")
+    threading.Thread(
+        target=_run_completion, args=(project, target["name"], names), daemon=True
+    ).start()
+    return {"status": "running", "part_names": names}
+
+
+# ---------------- 智能 UV ----------------
+
+
+def _active_uv_target(snap: dict) -> dict:
+    target = _active_round(snap)
+    for rev in target.get("revisions", []):
+        if rev.get("name") == snap.get("active_revision"):
+            return rev
+    return target
+
+
+def _run_smart_uv(project: Project, bake: bool | None) -> None:
+    try:
+        result = run_smart_uv(project.workdir, _progress(project), bake=bake)
+
+        def save(data):
+            target = _round(data, result["round"])
+            if result["revision"] is None:
+                target["smart_uv_glb"] = result["smart_uv_glb"]
+                target["uv_render"] = result["uv_render"]
+            for rev in target.get("revisions", []):
+                if rev.get("name") == result["revision"]:
+                    rev["smart_uv_glb"] = result["smart_uv_glb"]
+                    rev["uv_render"] = result["uv_render"]
+            data.update(
+                status="success",
+                stage="smart_uv",
+                progress=100,
+                message="智能 UV 完成",
+                error=None,
+                credits=float(data.get("credits", 0.0)) + result["credits"],
+            )
+
+        project.mutate(save)
+    except Exception as exc:
+        _fail(project, exc)
+
+
+@app.post("/api/projects/{project_id}/smart-uv", status_code=202)
+def smart_uv_project(project_id: str, req: SmartUvRequest):
+    """对照 uv_test：POST /mesh/uv 重展当前网格 UV。"""
+    _check_key()
+    project = _project(project_id)
+    snap = project.snapshot()
+    if not snap.get("active_round"):
+        raise HTTPException(409, "请先完成智能分割再做智能 UV")
+    if snap.get("status") == "running":
+        raise HTTPException(409, "有任务正在运行，请稍候")
+    project.update(
+        status="running",
+        stage="uv",
+        progress=0,
+        message="准备智能 UV",
+        error=None,
+    )
+    threading.Thread(
+        target=_run_smart_uv, args=(project, req.bake), daemon=True
+    ).start()
+    return {"status": "running"}
+
+
+@app.get("/api/projects/{project_id}/uv-preview")
+def uv_preview(project_id: str):
+    """智能 UV 布局预览图（webp）。"""
+    snap = _project(project_id).snapshot()
+    path = Path(_active_uv_target(snap).get("uv_render") or "")
+    if not path.is_file():
+        raise HTTPException(404, "尚未生成 UV 布局预览")
+    return FileResponse(path, media_type="image/webp", filename=f"{project_id[:8]}_uv.webp")
+
+
+# ---------------- 生成贴图 ----------------
+
+
+def _textured_glb(snap: dict) -> Path:
+    """当前贴图产物：优先激活修订，未补全时取分割轮次自身的贴图。"""
+    target = _active_round(snap)
+    for rev in target.get("revisions", []):
+        if rev.get("name") == snap.get("active_revision"):
+            return Path(rev.get("textured_glb") or "")
+    return Path(target.get("textured_glb") or "")
+
+
+@app.post("/api/projects/{project_id}/texture", status_code=202)
+def texture_project(project_id: str, req: TextureRequest):
+    """生成贴图（models/texture，原始输入图作参考）。
+
+    已补全时贴到最新修订，仅分割完成时直接贴到分割结果，因此首轮分割后即可使用。
+    """
+    _check_key()
+    _check_texture_quality(req.texture_quality)
+    project = _project(project_id)
+    snap = project.snapshot()
+    if not snap.get("active_round"):
+        raise HTTPException(409, "请先完成智能分割再生成贴图")
+    if snap.get("status") == "running":
+        raise HTTPException(409, "有任务正在运行，请稍候")
+    project.update(
+        texture_settings={
+            "enabled": True,
+            "pbr": req.pbr,
+            "quality": req.texture_quality,
+        },
+        status="running",
+        stage="texture",
+        progress=0,
+        message="准备生成贴图",
+        error=None,
+    )
+    threading.Thread(
+        target=_run_texture,
+        args=(project, req.pbr, req.texture_quality),
+        daemon=True,
+    ).start()
+    return {"status": "running"}
+
+
+@app.get("/api/projects/{project_id}/textured-model")
+def textured_model(project_id: str):
+    """当前贴图模型 GLB（生成贴图后可用）。"""
+    snap = _project(project_id).snapshot()
+    path = _textured_glb(snap)
+    if not path.is_file():
+        raise HTTPException(404, "贴图模型尚未生成")
+    return FileResponse(
+        path, media_type="model/gltf-binary", filename=f"{project_id[:8]}_textured.glb"
+    )
+
+
+# ---------------- 随机换色 ----------------
+
+
+@app.post("/api/projects/{project_id}/recolor")
+def recolor_project(project_id: str, req: RecolorRequest):
+    """按部件重新随机赋顶点色：重写 viewer.glb，视口与后续导出保持一致。"""
+    project = _project(project_id)
+    snap = project.snapshot()
+    if not snap.get("active_revision"):
+        raise HTTPException(409, "尚无补全结果")
+    source = project.workdir / "completed.glb"
+    if not source.exists():
+        raise HTTPException(409, "尚无补全结果")
+    seed = req.seed if req.seed is not None else random.randrange(2**31)
+    parts = mesh_ops.load_parts(source)
+    mesh_ops.apply_vertex_colors(parts, mesh_ops.random_palette(len(parts), seed))
+    exporters.export_glb_combined(parts, project.workdir / "viewer.glb")
+    infos = [part.info() for part in parts]
+
+    def save(data):
+        target = _round(data, data["active_round"])
+        for rev in target.get("revisions", []):
+            if rev["name"] == data["active_revision"]:
+                rev["palette_seed"] = seed
+                rev["parts"] = infos
+
+    project.mutate(save)
+
+    # 同步 manifest：后续重补从 manifest 读上一修订的 palette_seed，
+    # 不同步会导致重补后颜色跳回换色前
+    manifest_path = project.workdir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for manifest_round in manifest["segment_rounds"]:
+        if manifest_round["name"] != snap["active_round"]:
+            continue
+        for manifest_rev in manifest_round.get("revisions", []):
+            if manifest_rev["name"] == snap["active_revision"]:
+                manifest_rev["palette_seed"] = seed
+                manifest_rev["parts"] = infos
+    manifest["parts"] = infos
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return {"parts": infos, "seed": seed}
+
+
+# ---------------- 导出 ----------------
+
+
+@app.post("/api/projects/{project_id}/export")
+def export_project(project_id: str, req: ExportRequest):
+    """导出当前视图几何。分割完成即可导出；未补全时部件带开口且无顶点色。"""
+    project = _project(project_id)
+    snap = project.snapshot()
+    source = _current_geometry(project, snap)
+    parts = mesh_ops.load_parts(source)  # 已含顶点色（若有），导出为合拢几何
+    ext = "zip" if req.form == "parts" else req.format
+    name = f"{project.id[:8]}_{req.form}"
+    if req.part_name:
+        name += f"_{req.part_name}"
+    destination = project.workdir / "exports" / f"{name}.{ext}"
+    destination.parent.mkdir(exist_ok=True)
+
+    tripo_client = None
+    if req.format == "fbx" and not config.TRIPO_MOCK and config.TRIPO_API_KEY:
+        tripo_client = make_client()
+
+    try:
+        path, warning = exporters.export_model(
+            parts,
+            req.form,
+            req.format,
+            destination,
+            part_name=req.part_name,
+            tripo_client=tripo_client,
+        )
+    except ExportError as exc:
+        raise HTTPException(422, str(exc))
+    except TripoError as exc:
+        raise HTTPException(502, f"Tripo 转换失败: {exc}")
+    headers = {}
+    if warning:
+        # ASCII-only header：中文警告放 URL 编码，前端 decodeURIComponent 展示
+        from urllib.parse import quote
+
+        headers["X-Export-Warning"] = quote(warning)
+    media = "application/zip" if ext == "zip" else "application/octet-stream"
+    return FileResponse(path, media_type=media, filename=path.name, headers=headers)
+
+
+# ---------------- 健康与设置 ----------------
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "ok": True,
+        "service": "smart",
+        "mock": config.TRIPO_MOCK,
+        "has_key": bool(config.TRIPO_API_KEY),
+        "blender": exporters.find_blender(),
+    }
+
+
+def _masked_key() -> str | None:
+    key = config.TRIPO_API_KEY
+    if not key:
+        return None
+    return f"{key[:4]}…{key[-4:]}" if len(key) > 8 else "…"
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {
+        "mock": config.TRIPO_MOCK,
+        "has_key": bool(config.TRIPO_API_KEY),
+        "openai_ready": bool(config.OPENAI_API_KEY or config.TRIPO_MOCK),
+        "smart_uv_ready": bool(
+            config.TRIPO_INTL_STAGING_API_KEY or config.TRIPO_API_KEY or config.TRIPO_MOCK
+        ),
+        "smart_uv_staging": bool(config.TRIPO_INTL_STAGING_API_KEY or config.TRIPO_MOCK),
+        "key_masked": _masked_key(),
+        "proxy": config.TRIPO_PROXY or None,
+        "proxy_effective": config.resolve_proxy(),
+    }
+
+
+class ApiKeyRequest(BaseModel):
+    api_key: str
+    verify: bool = True  # 保存前调余额接口校验密钥有效性
+
+
+@app.post("/api/settings/api-key")
+def set_api_key(req: ApiKeyRequest):
+    """保存 Tripo API Key（写入 .env 并即时生效）。空串清除密钥。"""
+    key = req.api_key.strip()
+    balance: float | None = None
+
+    if key and req.verify:
+        # 与 TripoClient 一致：短连接超时 + .ai/.com 双域名回退，避免本地直连 .ai 卡死。
+        from core.tripo_client import TripoClient
+
+        try:
+            client = TripoClient(api_key=key, timeout=20.0)
+            data = client.balance()
+        except Exception as e:
+            from core.errors import TripoError
+
+            if isinstance(e, TripoError):
+                detail = str(e)
+                if e.suggestion:
+                    detail = f"{detail}（建议：{e.suggestion}）"
+                raise HTTPException(502 if "连接" in detail else 400, detail)
+            raise HTTPException(502, f"无法连接 Tripo 验证密钥: {e}")
+        balance = float(data.get("balance") or 0)
+
+    config.set_api_key(key)
+    return {
+        "ok": True,
+        "mock": config.TRIPO_MOCK,
+        "has_key": bool(config.TRIPO_API_KEY),
+        "key_masked": _masked_key(),
+        "balance": balance,
+    }
+
+
+class ProxyRequest(BaseModel):
+    proxy: str
+
+
+@app.get("/api/design/forest-background")
+def forest_background():
+    """返回本机配置的森林背景图，不允许前端读取任意本地路径。"""
+    path = Path(config.FOREST_BACKGROUND_PATH)
+    if not path.is_file():
+        raise HTTPException(404, "未配置工作台背景图")
+    return FileResponse(path)
+
+
+@app.post("/api/settings/proxy")
+def set_proxy(req: ProxyRequest):
+    """保存 TRIPO_PROXY（写入 .env 并即时生效）。空串清除，回退环境变量/系统代理。"""
+    proxy = req.proxy.strip()
+    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
+        raise HTTPException(400, "代理地址需以 http:// / https:// / socks5:// 开头")
+    config.set_proxy(proxy)
+    return {
+        "ok": True,
+        "proxy": config.TRIPO_PROXY or None,
+        "proxy_effective": config.resolve_proxy(),
+    }
+
+
+# 生产模式：npm run build 后由后端直接伺服前端
+_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+if _dist.exists():
+    app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")

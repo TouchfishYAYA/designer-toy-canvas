@@ -1,0 +1,294 @@
+/** 智能分割后端 API 客户端（/api 由 Vite 代理或同源后端伺服）。 */
+
+export interface PartInfo {
+  name: string;
+  vertices: number;
+  faces: number;
+  color: [number, number, number] | null;
+}
+
+export interface Revision {
+  name: string;
+  task_id: string;
+  part_names: string[] | null;
+  completion_mode: string;
+  palette_seed: number | null;
+  completed_glb: string;
+  assembled_glb: string;
+  rendered_image: string | null;
+  /** 生成贴图后的 GLB 路径（models/texture 产物），未生成为空。 */
+  textured_glb?: string | null;
+  smart_uv_glb?: string | null;
+  uv_render?: string | null;
+  parts: PartInfo[];
+  credits: number;
+}
+
+export interface SegmentRound {
+  name: string;
+  seg_type: string;
+  hint: string | null;
+  /** mask 轮次为 null：划分由 Mask 决定，粒度不参与。 */
+  granularity: string | null;
+  task_id: string;
+  seg_task_id: string;
+  prompt: string | null;
+  segment_glb: string;
+  viewer_glb: string;
+  mask_image: string | null;
+  /** 未补全就直接贴图时的产物路径（models/texture），未生成为空。 */
+  textured_glb?: string | null;
+  smart_uv_glb?: string | null;
+  uv_render?: string | null;
+  parts: PartInfo[];
+  credits: number;
+  revisions: Revision[];
+}
+
+export interface MaskChatMessage {
+  role: "user" | "assistant" | "error";
+  text: string;
+  candidate?: number;
+  /** role=error 时携带失败的原指令，供「重试」直接重发。 */
+  retry?: string;
+}
+
+export interface MaskChat {
+  messages: MaskChatMessage[];
+  candidates: number;
+  credits?: number;
+}
+
+export interface ProjectSnapshot {
+  id: string;
+  name: string;
+  status: "running" | "success" | "failed";
+  stage: string;
+  progress: number;
+  message: string;
+  error: string | null;
+  generation: Record<string, unknown> | null;
+  mask_chat?: MaskChat | null;
+  rounds: SegmentRound[];
+  active_round: string | null;
+  active_revision: string | null;
+  credits: number;
+}
+
+export interface Settings {
+  mock: boolean;
+  has_key: boolean;
+  openai_ready: boolean;
+  smart_uv_ready?: boolean;
+  smart_uv_staging?: boolean;
+  key_masked: string | null;
+  balance?: number | null;
+  proxy?: string | null;
+  proxy_effective?: string | null;
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      detail = (await resp.json()).detail ?? detail;
+    } catch {
+      /* 保留默认 detail */
+    }
+    throw new Error(detail);
+  }
+  return resp.json() as Promise<T>;
+}
+
+export interface SegmentOptions {
+  hint?: string;
+  granularity: string;
+}
+
+export type ModelQuality = "high" | "low";
+
+/** 创建项目：可选上传分割图；有 Mask 走 mesh/segment v2，否则走 smartsegment。 */
+export async function createProject(
+  image: File,
+  options: SegmentOptions & {
+    quality?: ModelQuality;
+    faceLimit: number;
+    maskImage?: File;
+    generateTexture?: boolean;
+    texturePbr?: boolean;
+    textureQuality?: "standard" | "detailed";
+  },
+  name?: string,
+): Promise<string> {
+  const fd = new FormData();
+  fd.append("image", image);
+  if (options.maskImage) fd.append("mask_image", options.maskImage);
+  if (name) fd.append("name", name);
+  if (options.hint) fd.append("hint", options.hint);
+  fd.append("granularity", options.granularity);
+  fd.append("quality", options.quality ?? "high");
+  fd.append("face_limit", String(options.faceLimit));
+  fd.append("generate_texture", String(options.generateTexture ?? false));
+  fd.append("texture_pbr", String(options.texturePbr ?? true));
+  fd.append("texture_quality", options.textureQuality ?? "detailed");
+  const result = await request<{ project_id: string }>("/api/projects", { method: "POST", body: fd });
+  return result.project_id;
+}
+
+/** 重新智能分割：换提示词/粒度，对同一基模重分割。 */
+export async function resegmentProject(projectId: string, options: SegmentOptions): Promise<void> {
+  await request(`/api/projects/${projectId}/resegment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ hint: options.hint ?? null, granularity: options.granularity }),
+  });
+}
+
+export async function completeProject(projectId: string): Promise<void> {
+  await request(`/api/projects/${projectId}/complete`, { method: "POST" });
+}
+
+export async function retryParts(projectId: string, partNames: string[]): Promise<void> {
+  await request(`/api/projects/${projectId}/retry`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ part_names: partNames }),
+  });
+}
+
+export async function recolorProject(projectId: string, seed?: number): Promise<PartInfo[]> {
+  const result = await request<{ parts: PartInfo[]; seed: number }>(
+    `/api/projects/${projectId}/recolor`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seed: seed ?? null }),
+    },
+  );
+  return result.parts;
+}
+
+export const getProject = (projectId: string): Promise<ProjectSnapshot> =>
+  request(`/api/projects/${projectId}`);
+
+export function subscribeProject(
+  projectId: string,
+  onSnapshot: (snap: ProjectSnapshot) => void,
+  onError?: () => void,
+): () => void {
+  const source = new EventSource(`/api/projects/${projectId}/events`);
+  source.onmessage = (event) => onSnapshot(JSON.parse(event.data) as ProjectSnapshot);
+  if (onError) source.onerror = onError;
+  return () => source.close();
+}
+
+export const modelUrl = (projectId: string): string =>
+  `/api/projects/${projectId}/model?t=${Date.now()}`;
+export const maskUrl = (projectId: string): string =>
+  `/api/projects/${projectId}/mask?t=${Date.now()}`;
+export const maskCandidateUrl = (projectId: string, index: number): string =>
+  `/api/projects/${projectId}/mask-candidate/${index}`;
+export const texturedModelUrl = (projectId: string): string =>
+  `/api/projects/${projectId}/textured-model?t=${Date.now()}`;
+export const uvPreviewUrl = (projectId: string): string =>
+  `/api/projects/${projectId}/uv-preview?t=${Date.now()}`;
+
+export interface TextureOptions {
+  /** 输出 PBR 材质（金属度/粗糙度贴图）。 */
+  pbr: boolean;
+  /** standard 标准 | detailed 高质量。 */
+  quality: string;
+}
+
+/** 智能重展 UV（POST /mesh/uv）。bake 省略时由服务端按是否已有贴图决定。 */
+export async function smartUvProject(
+  projectId: string,
+  bake?: boolean,
+): Promise<void> {
+  await request(`/api/projects/${projectId}/smart-uv`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ bake: bake ?? null }),
+  });
+}
+
+/** 生成贴图（models/texture）：已补全贴到修订，否则贴到分割结果。 */
+export async function textureProject(
+  projectId: string,
+  options: TextureOptions,
+): Promise<void> {
+  await request(`/api/projects/${projectId}/texture`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pbr: options.pbr, texture_quality: options.quality }),
+  });
+}
+
+/** 对话生成分割 Mask 候选（图生图）。retry 表示重发上一条失败指令。 */
+export async function maskChat(
+  projectId: string,
+  message: string,
+  retry = false,
+): Promise<void> {
+  await request(`/api/projects/${projectId}/mask-chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, retry }),
+  });
+}
+
+/** 用最新 Mask 候选作 ref_image 重新分割当前基模。 */
+export async function segmentWithMask(projectId: string): Promise<void> {
+  await request(`/api/projects/${projectId}/segment-with-mask`, { method: "POST" });
+}
+
+/** 导出并触发浏览器下载；返回可选的服务端警告文案。 */
+export async function exportAndDownload(
+  projectId: string,
+  form: string,
+  format: string,
+  partName?: string,
+): Promise<string | null> {
+  const resp = await fetch(`/api/projects/${projectId}/export`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ form, format, part_name: partName ?? null }),
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      detail = (await resp.json()).detail ?? detail;
+    } catch {
+      /* 保留默认 detail */
+    }
+    throw new Error(detail);
+  }
+  const warning = resp.headers.get("X-Export-Warning");
+  const blob = await resp.blob();
+  const disposition = resp.headers.get("Content-Disposition") ?? "";
+  const match = /filename\*?=(?:UTF-8''|"?)([^";]+)/i.exec(disposition);
+  const filename = match ? decodeURIComponent(match[1]) : `export.${format}`;
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(link.href);
+  return warning ? decodeURIComponent(warning) : null;
+}
+
+export const getSettings = (): Promise<Settings> => request("/api/settings");
+
+export const saveApiKey = (apiKey: string): Promise<Settings & { ok: boolean }> =>
+  request("/api/settings/api-key", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ api_key: apiKey, verify: true }),
+  });
+
+export const saveProxy = (proxy: string): Promise<Settings & { ok: boolean }> =>
+  request("/api/settings/proxy", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proxy }),
+  });
