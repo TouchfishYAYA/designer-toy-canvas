@@ -33,6 +33,7 @@ export interface SegmentRound {
   task_id: string;
   seg_task_id: string;
   prompt: string | null;
+  part_labels?: Record<string, string>;
   segment_glb: string;
   viewer_glb: string;
   mask_image: string | null;
@@ -43,6 +44,7 @@ export interface SegmentRound {
   parts: PartInfo[];
   credits: number;
   revisions: Revision[];
+  part_merges?: { name: string; part_names: string[]; label?: string; color?: PartInfo["color"] }[];
 }
 
 export interface MaskChatMessage {
@@ -154,6 +156,18 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ part_names: partNames }),
+  });
+}
+
+export function mergeParts(
+  project: ProjectSnapshot, partNames: string[],
+): Promise<{ project: ProjectSnapshot; part_name: string }> {
+  return request(`/api/projects/${project.id}/merge-parts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      part_names: partNames, round_name: project.active_round, revision_name: project.active_revision,
+    }),
   });
 }
 

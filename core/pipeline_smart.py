@@ -7,9 +7,8 @@
 - 重新分割 seg_type=model：对基模 GLB 重分割（新 hint / granularity），基模不重建；
 - 补全用轮次 output.seg_task_id 作为 mesh/complete 的 input。
 
-着色时机（产品约束）：分割阶段不着色（中性材质验收边界），
-智能补全之后才按 random_palette(palette_seed) 写入部件顶点色；
-seed 持久化在修订记录里，单件重补沿用同一 seed，颜色跨修订稳定。
+分割阶段从 Mask 提取部件顶点色。补全和重补按部件名继承 Mask 颜色，
+缺少可用 Mask 时使用固定种子的随机配色。
 
 纯同步阻塞，调用方（backend 线程 / Blender operator / 脚本）自行决定并发方式。
 每个远端任务成功后立即下载临时 URL，并把状态组装进 manifest.json。
@@ -19,11 +18,12 @@ from __future__ import annotations
 import json
 import random
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from . import config, exporters, mesh_ops
+from .mask_colors import MASK_LABEL_COLORS, apply_mask_colors, mask_part_labels
 
 # progress(stage, pct 0-100, message)
 ProgressFn = Callable[[str, int, str], None]
@@ -98,10 +98,11 @@ class SegmentRoundResult:
     seg_task_id: str         # 底层网格分割任务 id（mesh/complete 的 input）
     prompt: str | None       # 服务端识别出的语义标签串
     segment_glb: str
-    viewer_glb: str          # 部件名规范化，无顶点色（中性验收）
+    viewer_glb: str          # 部件名规范化，可带 Mask 顶点色
     mask_image: str | None   # 分割 mask 示意图
     parts: list[dict]
     credits: float
+    part_labels: dict[str, str] = field(default_factory=dict)
 
 
 def _resolve_options(options: PipelineOptions | None) -> PipelineOptions:
@@ -381,7 +382,9 @@ def run_smart_segment_round(
         mask_image = str(round_dir / "mask.png")
         client.download(output["mask_url"], mask_image)
 
-    parts = mesh_ops.load_parts(segment_glb)  # 不着色，仅规范化部件名
+    parts = mesh_ops.load_parts(segment_glb)
+    if mask_image:
+        apply_mask_colors(parts, mask_image)
     viewer_glb = round_dir / "viewer.glb"
     progress("segment", 97, "优化高模预览")
     exporters.export_glb_combined(parts, viewer_glb, include_normals=False)
@@ -423,6 +426,8 @@ def run_mask_generate(
     *,
     client=None,
     retry: bool = False,
+    edited_mask_context: str | None = None,
+    edited_mask: Path | bytes | None = None,
 ) -> dict:
     """OpenAI 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
 
@@ -482,11 +487,15 @@ def run_mask_generate(
             granularity=granularity,
             requests=requests,
             previous_labels=chat.get("labels"),
+            edited_mask_context=edited_mask_context,
+            edited_mask=edited_mask,
         )
-    chat["labels"] = labels
-    _write_manifest(workdir, manifest)
-
+    names = list(dict.fromkeys(label.strip() for label in labels.split(",") if label.strip()))
+    label_colors = dict(zip(names, MASK_LABEL_COLORS)) if len(names) <= len(MASK_LABEL_COLORS) else {}
     prompt = MASK_PROMPT_HEAD + labels
+    if label_colors:
+        prompt += "\n\nUse exactly these sRGB hex colors for the categories. Do not swap or invent colors:\n"
+        prompt += "\n".join(f"- {name}: {color}" for name, color in label_colors.items())
     prompt += (
         "\n\nAdditional guidance — use this only to locate and disambiguate the "
         "listed categories; never change the strict output-format rules:\n"
@@ -520,6 +529,7 @@ def run_mask_generate(
     progress("mask", 90, "下载 Mask 候选")
     client.download(url, candidate)
     chat["candidates"] = index
+    chat["labels"] = labels
     entry: dict[str, Any] = {
         "role": "assistant",
         "text": (
@@ -527,6 +537,8 @@ def run_mask_generate(
             "满意就点「用此 Mask 重新分割」，不满意请继续描述调整。"
         ),
         "candidate": index,
+        "labels": labels,
+        "label_colors": label_colors,
     }
     candidate_path = str(candidate)
     chat["messages"].append(entry)
@@ -636,11 +648,20 @@ def run_mask_segment_round(
     if generation is None:
         raise ValueError("基模尚未生成，无法按 Mask 重新分割")
     chat = manifest.get("mask_chat") or {}
+    candidate_labels = None
+    label_colors = {}
     if mask_path is None:
         count = int(chat.get("candidates", 0))
         if not count:
             raise ValueError("尚未生成 Mask 候选，请先在对话框中描述部件划分")
         mask_path = workdir / "mask_chat" / f"candidate_{count:03d}.png"
+        candidate = next((m for m in reversed(chat.get("messages", [])) if m.get("candidate") == count), {})
+        candidate_labels = candidate.get("labels")
+        if not candidate_labels:
+            text = candidate.get("text", "")
+            prefix = "OpenAI 识别部件："
+            candidate_labels = text.removeprefix(prefix).split("。已生成第", 1)[0] if text.startswith(prefix) else chat.get("labels")
+        label_colors = candidate.get("label_colors", {})
     mask_path = Path(mask_path)
     if not mask_path.exists():
         raise ValueError(f"Mask 文件不存在: {mask_path}")
@@ -683,7 +704,8 @@ def run_mask_segment_round(
     mask_image = str(round_dir / "mask.png")
     shutil.copyfile(mask_path, mask_image)
 
-    parts = mesh_ops.load_parts(segment_glb)  # 不着色，仅规范化部件名
+    parts = mesh_ops.load_parts(segment_glb)
+    apply_mask_colors(parts, mask_image, reference_mask=True)
     viewer_glb = round_dir / "viewer.glb"
     progress("segment", 97, "优化分割预览")
     exporters.export_glb_combined(parts, viewer_glb, include_normals=False)
@@ -703,12 +725,13 @@ def run_mask_segment_round(
         task_id=task_id,
         seg_task_id=task_id,  # mesh/complete 的 input 直接用 mesh/segment 任务 id
         # 对话候选优先用 OpenAI 标签；直接上传的 Mask 接收网格分割返回标签（若有）。
-        prompt=chat.get("labels") or output.get("prompt"),
+        prompt=candidate_labels or output.get("prompt"),
         segment_glb=str(segment_glb),
         viewer_glb=str(viewer_glb),
         mask_image=mask_image,
         parts=[part.info() for part in parts],
         credits=credits,
+        part_labels=mask_part_labels(parts, label_colors),
     )
     entry = asdict(result)
     entry["name"] = entry.pop("round_name")
@@ -775,13 +798,21 @@ def _run_completion(
         base_parts = mesh_ops.load_parts(previous)
         assembled_parts = mesh_ops.replace_parts(base_parts, completed_parts, part_names)
 
-    # 顶点色在补全后才生成；重补修订沿用上一版 seed，颜色跨修订稳定
     previous_seed = revisions[-1].get("palette_seed") if revisions else None
-    palette_seed = previous_seed if previous_seed is not None else random.randrange(2**31)
-    progress("colorize", 90, "按部件写入随机顶点色")
-    mesh_ops.apply_vertex_colors(
-        assembled_parts, mesh_ops.random_palette(len(assembled_parts), palette_seed)
-    )
+    mask_colors = {part["name"]: tuple(part["color"]) for part in segment_round.parts if part.get("color")}
+    use_mask = previous_seed is None and any(part.name in mask_colors for part in assembled_parts)
+    if use_mask:
+        palette_seed = None
+        progress("colorize", 90, "继承分割图顶点色")
+        for part in assembled_parts:
+            if part.name in mask_colors:
+                mesh_ops.apply_vertex_color(part, mask_colors[part.name], srgb=True)
+    else:
+        palette_seed = previous_seed if previous_seed is not None else random.randrange(2**31)
+        progress("colorize", 90, "按部件写入随机顶点色")
+        mesh_ops.apply_vertex_colors(
+            assembled_parts, mesh_ops.random_palette(len(assembled_parts), palette_seed)
+        )
     assembled_glb = revision_dir / "assembled.glb"
     exporters.export_glb_combined(assembled_parts, assembled_glb)
     shutil.copyfile(assembled_glb, workdir / "completed.glb")
@@ -821,7 +852,7 @@ def run_complete_all(
     *,
     client=None,
 ) -> PipelineResult:
-    """补全指定分割轮次的全部部件，随后写入随机顶点色。"""
+    """补全指定分割轮次的全部部件，随后写入部件顶点色。"""
     return _run_completion(
         segment_round, None, options, progress, cancel_check, client
     )

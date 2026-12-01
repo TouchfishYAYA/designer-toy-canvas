@@ -50,16 +50,16 @@ def _clean_labels(raw: str) -> str:
 
 
 def _user_text(
-    granularity: str, requests: list[str], previous_labels: str | None
+    granularity: str, requests: list[str], previous_labels: str | None,
+    edited_mask_context: str | None = None, has_edited_mask: bool = False,
 ) -> str:
     sections = [
         "Analyze the image and output the segmentation label list now.",
         f"Granularity: {GRANULARITY_DESC.get(granularity, GRANULARITY_DESC['medium'])}.",
     ]
     if previous_labels:
-        sections.append(
-            f"Previous label list (revise it): {previous_labels}"
-        )
+        label_description = "Earlier Mask candidate labels" if edited_mask_context else "Previous label list (revise it)"
+        sections.append(f"{label_description}: {previous_labels}")
     if requests:
         adjustments = "; ".join(
             f"{index}. {request}" for index, request in enumerate(requests, 1)
@@ -68,8 +68,30 @@ def _user_text(
             "User adjustment requests (apply all; later requests override earlier): "
             + adjustments
         )
+    if edited_mask_context:
+        image_guidance = " The second image is the current edited Mask." if has_edited_mask else ""
+        sections.append(
+            "Current model labels after local edits (use them to resolve names in the user's request):\n"
+            + edited_mask_context
+            + "\nUse these local edits as the current state whenever they conflict with older labels or requests."
+            " Treat each combined label as one category unless the latest request explicitly changes it."
+            " Apply the latest request to the current state. When it names a specific part, edit that part"
+            " and keep unrelated categories intact."
+            + image_guidance
+        )
     sections.append("Output the comma-separated label list:")
     return "\n".join(sections)
+
+
+def _image_content(image: str | Path | bytes) -> dict:
+    if isinstance(image, bytes):
+        mime, data = "image/png", image
+    else:
+        path = Path(image)
+        mime = mimetypes.guess_type(path.name)[0] or "image/png"
+        data = path.read_bytes()
+    encoded = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"}}
 
 
 def generate_segment_labels(
@@ -78,6 +100,8 @@ def generate_segment_labels(
     granularity: str = "medium",
     requests: list[str] | None = None,
     previous_labels: str | None = None,
+    edited_mask_context: str | None = None,
+    edited_mask: Path | bytes | None = None,
 ) -> str:
     """调用 api.openai.com 的视觉 Chat Completions，返回逗号分隔标签。"""
     if not ready():
@@ -85,31 +109,22 @@ def generate_segment_labels(
             "未配置 OPENAI_API_KEY",
             suggestion="在 .env 中设置 OpenAI 官方 API Key",
         )
-    image_path = Path(image_path)
-    mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
-    encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    content = [
+        {
+            "type": "text",
+            "text": _user_text(
+                granularity, requests or [], previous_labels, edited_mask_context, edited_mask is not None
+            ),
+        },
+        _image_content(image_path),
+    ]
+    if edited_mask is not None:
+        content.append(_image_content(edited_mask))
     payload = {
         "model": config.OPENAI_MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": _user_text(
-                            granularity, requests or [], previous_labels
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{mime};base64,{encoded}",
-                            "detail": "high",
-                        },
-                    },
-                ],
-            },
+            {"role": "user", "content": content},
         ],
         # GPT-5.x 的推理 token 也计入上限；太小会导致最终 content 为空。
         "max_completion_tokens": 4000,

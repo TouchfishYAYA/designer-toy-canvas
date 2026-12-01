@@ -33,7 +33,7 @@ VENV_PY=".venv/bin/python"
 [ -x "$VENV_PY" ] || "$PY" -m venv .venv
 
 # 用实际 import 判断而非目录是否存在：上次安装中断也能自动补齐
-if ! "$VENV_PY" -c 'import fastapi, uvicorn, trimesh, scipy, httpx, dotenv' 2>/dev/null; then
+if ! "$VENV_PY" -c 'import fastapi, uvicorn, trimesh, scipy, httpx, dotenv, PIL' 2>/dev/null; then
   echo "首次启动：正在安装依赖，约 1-3 分钟（取决于网速）…"
   "$VENV_PY" -m pip install --quiet --upgrade pip
   "$VENV_PY" -m pip install -r requirements.txt

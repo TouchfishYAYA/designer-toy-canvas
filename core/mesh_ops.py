@@ -75,9 +75,26 @@ def apply_vertex_colors(
 ) -> None:
     """每个部件全部顶点写同一颜色（GLB COLOR_0，RGBA）。"""
     for part, rgb in zip(parts, colors):
-        part.color = rgb
-        rgba = np.tile(np.array([*rgb, 255], dtype=np.uint8), (len(part.mesh.vertices), 1))
+        apply_vertex_color(part, rgb)
+
+
+def apply_vertex_color(
+    part: Part, rgb: tuple[int, int, int], *, srgb: bool = False, preserve_texture: bool = False
+) -> None:
+    part.color = rgb
+    channels = np.array(rgb)
+    if srgb:
+        # Mask pixels are sRGB. glTF COLOR_0 multiplies the base color in linear space.
+        values = channels / 255
+        channels = np.rint(255 * np.where(values <= 0.04045, values / 12.92, ((values + 0.055) / 1.055) ** 2.4))
+    rgba = np.tile(np.array([*channels, 255], dtype=np.uint8), (len(part.mesh.vertices), 1))
+    if preserve_texture and part.mesh.visual.kind == "texture":
+        part.mesh.visual.vertex_attributes["color"] = rgba
+    else:
         part.mesh.visual = trimesh.visual.ColorVisuals(part.mesh, vertex_colors=rgba)
+
+
+
 def replace_parts(
     base_parts: list[Part],
     revised_parts: list[Part],
@@ -161,6 +178,35 @@ def explode_offsets(parts: list[Part], t: float, strength: float = 0.9) -> dict[
 def merged_mesh(parts: list[Part]) -> trimesh.Trimesh:
     """合并为单网格，顶点色保留。"""
     return trimesh.util.concatenate([p.mesh for p in parts])
+
+
+def merge_parts(
+    parts: list[Part],
+    groups: list[dict],
+    colors: dict[str, tuple[int, int, int]],
+) -> list[Part]:
+    """Replace each merge group with one welded mesh and its shared color."""
+    group_names = {name: group["name"] for group in groups for name in group["part_names"]}
+    merged_names = {group["name"] for group in groups}
+    buckets: dict[str, list[Part]] = {}
+    for part in parts:
+        buckets.setdefault(group_names.get(part.name, part.name), []).append(part)
+
+    result: list[Part] = []
+    for name, members in buckets.items():
+        if name not in merged_names:
+            result.append(members[0])
+            continue
+        merged = Part(name, merged_mesh(members))
+        if len(members) > 1:
+            mesh = merged.mesh
+            mesh.merge_vertices(merge_norm=True, digits_vertex=6)
+            mesh.update_faces(mesh.unique_faces() & mesh.nondegenerate_faces())
+            mesh.remove_unreferenced_vertices()
+        if name in colors:
+            apply_vertex_color(merged, colors[name], srgb=True, preserve_texture=True)
+        result.append(merged)
+    return result
 
 
 def combined_scene(parts: list[Part]) -> trimesh.Scene:

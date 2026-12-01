@@ -146,8 +146,8 @@ def main() -> None:
     manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["generation"]["base_file_token"], "重新分割应缓存基模 file_token"
 
-    # 3) 分割验收阶段不着色：顶点色在智能补全后才生成。
-    assert all(part["color"] is None for part in round_a.parts), "分割阶段不应写顶点色"
+    # 3) 模拟服务仅返回占位图，没有可匹配的 Mask 色区。
+    assert all(part["color"] is None for part in round_a.parts)
     assert all(part["color"] is None for part in round_b.parts)
     segmented_parts = mesh_ops.load_parts(round_b.viewer_glb)
     offsets = mesh_ops.explode_offsets(segmented_parts, t=0.5)

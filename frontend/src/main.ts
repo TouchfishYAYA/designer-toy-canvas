@@ -8,6 +8,7 @@ import {
   maskCandidateUrl,
   maskChat,
   maskUrl,
+  mergeParts,
   modelUrl,
   recolorProject,
   resegmentProject,
@@ -78,6 +79,7 @@ const partName = $("part-name");
 const partMeta = $("part-meta");
 const partSwatch = $("part-swatch");
 const isolateBtn = $<HTMLButtonElement>("isolate-btn");
+const mergeBtn = $<HTMLButtonElement>("merge-btn");
 const retryBtn = $<HTMLButtonElement>("retry-btn");
 const progressOverlay = $("progress-overlay");
 const progressFill = $("progress-fill");
@@ -91,8 +93,12 @@ let unsubscribe: (() => void) | null = null;
 let sourceFile: File | null = null;
 let maskFile: File | null = null;
 let loadedKey: string | null = null;
+let loadingModel: Promise<unknown> | null = null;
+let mergesKey: string | null = null;
+let merging = false;
 let recolorNonce = 0;
-let selectedPart: string | null = null;
+let renderedLabels = "";
+const chipParts = new Map<HTMLButtonElement, string[]>();
 let hasKey = false;
 let hasOpenAI = false;
 
@@ -170,11 +176,20 @@ function activeRound(snap: ProjectSnapshot): SegmentRound | null {
 function currentParts(snap: ProjectSnapshot): PartInfo[] {
   const round = activeRound(snap);
   if (!round) return [];
-  if (snap.active_revision) {
-    const revision = round.revisions.find((rev) => rev.name === snap.active_revision);
-    if (revision) return revision.parts;
+  const revision = round.revisions.find((rev) => rev.name === snap.active_revision);
+  const parts = revision?.parts ?? round.parts;
+  if (!round.part_merges?.length) return parts;
+
+  const grouped = new Set(round.part_merges.flatMap((group) => group.part_names));
+  const visible = parts.filter((part) => !grouped.has(part.name));
+  const viewerParts = new Map(viewer.parts.map(({ name, mesh }) => [name, mesh.geometry]));
+  for (const { name, color } of round.part_merges) {
+    const geometry = viewerParts.get(name);
+    if (!geometry) continue;
+    const vertices = geometry.getAttribute("position").count;
+    visible.push({ name, color: color ?? null, vertices, faces: (geometry.index?.count ?? vertices) / 3 });
   }
-  return round.parts;
+  return visible;
 }
 
 function renderLabels(snap: ProjectSnapshot): void {
@@ -186,65 +201,110 @@ function renderLabels(snap: ProjectSnapshot): void {
   labelsBar.hidden = false;
   maskThumb.src = round.mask_image && projectId ? maskUrl(projectId) : "";
   ($("mask-thumb-btn") as HTMLButtonElement).hidden = !round.mask_image;
-  labelChips.innerHTML = "";
+  const partNames = new Set(viewer.parts.map((part) => part.name));
+  const aliases = new Map(Object.entries(round.part_labels ?? {}));
   const labels = (round.prompt ?? "")
     .split(",")
     .map((label) => label.trim())
     .filter(Boolean);
-  const partNames = new Set(currentParts(snap).map((part) => part.name));
+  const labelByNodeName = new Map(labels.map((label) => [label.replace(/\s+/g, "_"), label]));
+  const originalLabel = (name: string): string => {
+    const numbered = /^tripo_part_(\d+)$/.exec(name);
+    return aliases.get(name) ?? labelByNodeName.get(name) ?? (numbered ? `部件 ${Number(numbered[1]) + 1}` : name);
+  };
+  const mergedLabels = new Map(round.part_merges?.map(({ name, label, part_names }) => [
+    name, label ?? [...new Set(part_names.map(originalLabel))].join(" and "),
+  ]));
+  const labelsByPart = new Map<string, string>();
   for (const label of labels) {
+    for (const name of partNames) {
+      if (aliases.get(name) === label || name === label || name === label.replace(/\s+/g, "_")) {
+        labelsByPart.set(name, label);
+      }
+    }
+  }
+  for (const name of [...partNames].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) {
+    if (labelsByPart.has(name)) continue;
+    labelsByPart.set(name, mergedLabels.get(name) ?? originalLabel(name));
+  }
+
+  const partsByLabel = new Map<string, string[]>();
+  for (const [name, label] of labelsByPart) {
+    const names = partsByLabel.get(label);
+    if (names) names.push(name);
+    else partsByLabel.set(label, [name]);
+  }
+
+  const key = JSON.stringify([...partsByLabel]);
+  if (key === renderedLabels) return;
+  renderedLabels = key;
+  labelChips.replaceChildren();
+  chipParts.clear();
+  for (const [label, names] of partsByLabel) {
     const chip = document.createElement("button");
+    chip.type = "button";
     chip.className = "label-chip";
     chip.textContent = label;
-    const normalized = label.replace(/\s+/g, "_");
-    const target = partNames.has(normalized)
-      ? normalized
-      : partNames.has(label)
-        ? label
-        : null;
-    chip.classList.toggle("linked", target !== null);
-    chip.addEventListener("click", () => {
-      if (target) selectPart(target === selectedPart ? null : target);
+    chipParts.set(chip, names);
+    updateChipSelection(chip, names);
+    chip.addEventListener("click", (event) => {
+      const additive = event.ctrlKey || event.shiftKey;
+      const allSelected = names.every((name) => viewer.selection.has(name));
+      if (!additive) {
+        viewer.setSelection(allSelected && viewer.selection.size === names.length ? [] : names);
+        return;
+      }
+      const selection = new Set(viewer.selection);
+      for (const name of names) {
+        if (allSelected) selection.delete(name);
+        else selection.add(name);
+      }
+      viewer.setSelection(selection);
     });
     labelChips.appendChild(chip);
   }
 }
 
+function updateChipSelection(chip: HTMLButtonElement, names: string[]): void {
+  const count = names.filter((name) => viewer.selection.has(name)).length;
+  chip.setAttribute("aria-pressed", count === names.length ? "true" : count ? "mixed" : "false");
+}
+
 function renderPartCard(): void {
-  if (!snapshot || !selectedPart) {
-    partCard.hidden = true;
-    return;
-  }
-  const info = currentParts(snapshot).find((part) => part.name === selectedPart);
-  if (!info) {
+  const count = viewer.selection.size;
+  if (!snapshot || !count) {
     partCard.hidden = true;
     return;
   }
   partCard.hidden = false;
-  partName.textContent = info.name;
-  partMeta.textContent = `${info.vertices.toLocaleString()} 顶点 · ${info.faces.toLocaleString()} 面`;
-  const color = info.color;
-  partSwatch.style.background = color
-    ? `rgb(${color[0]}, ${color[1]}, ${color[2]})`
-    : "rgb(128, 128, 128)";
-  retryBtn.hidden = !snapshot.active_revision;
-  for (const chip of labelChips.querySelectorAll(".label-chip")) {
-    chip.classList.toggle(
-      "active",
-      chip.textContent?.replace(/\s+/g, "_") === selectedPart || chip.textContent === selectedPart,
-    );
+  const parts = currentParts(snapshot).filter((part) => viewer.selection.has(part.name));
+  const vertices = parts.reduce((total, part) => total + part.vertices, 0);
+  const faces = parts.reduce((total, part) => total + part.faces, 0);
+  partMeta.textContent = parts.length === count ? `${vertices.toLocaleString()} 顶点 · ${faces.toLocaleString()} 面` : "";
+  partSwatch.hidden = count > 1;
+  const chip = [...chipParts].find(([, names]) => names.length === count && names.every((name) => viewer.selection.has(name)))?.[0];
+  if (count > 1) {
+    partName.textContent = chip ? `${chip.textContent} · ${count} 个网格` : `已选 ${count} 个部件`;
+  } else {
+    const name = viewer.selection.values().next().value;
+    partName.textContent = labelChips.querySelector('[aria-pressed="true"], [aria-pressed="mixed"]')?.textContent ?? name ?? "";
+    const color = parts[0]?.color;
+    partSwatch.style.background = color
+      ? `rgb(${color[0]}, ${color[1]}, ${color[2]})`
+      : viewer.parts.find((part) => part.name === name)?.vertexColorCss ?? "rgb(128, 128, 128)";
   }
+  retryBtn.hidden = !snapshot.active_revision;
+  retryBtn.disabled = snapshot.status === "running" || parts.length !== count;
+  retryBtn.textContent = count > 1 ? "重补所选部件" : "重补此部件";
+  mergeBtn.hidden = count < 2;
+  mergeBtn.disabled = merging || snapshot.status === "running" || parts.length !== count;
+  isolateBtn.textContent = viewer.isIsolated ? "退出隔离" : "隔离查看";
 }
 
-function selectPart(name: string | null): void {
-  selectedPart = name;
-  viewer.select(name);
+viewer.onSelect = () => {
+  for (const [chip, names] of chipParts) updateChipSelection(chip, names);
   renderPartCard();
-}
-
-viewer.onSelect = (name) => {
-  selectedPart = name;
-  renderPartCard();
+  if (!exportPop.hidden) syncExportNote();
 };
 
 viewer.onExplodeChanged = (t) => {
@@ -333,7 +393,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   renderMaskChat(snap);
 
   const completed = Boolean(snap.active_revision);
-  // 分割完成即可导出；未补全的部件带开口、无顶点色，由弹层文案提示。
+  // 分割完成即可导出，未补全的部件切口仍敞开。
   exportBtn.disabled = !snap.active_round;
   exportBtn.hidden = !snap.active_round;
 
@@ -349,18 +409,37 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   const revision = round?.revisions.find((rev) => rev.name === snap.active_revision);
   // 补全后看修订的贴图；未补全时看分割轮次自身的贴图
   const textured = Boolean(revision ? revision.textured_glb : round?.textured_glb);
-  const key = completed
+  const modelKey = completed
     ? `rev:${snap.active_round}:${snap.active_revision}:${recolorNonce}:${textured ? "tex" : ""}`
     : `round:${snap.active_round}:${textured ? "tex" : ""}`;
+  const activeModelKey = `${snap.id}:${modelKey}`;
+  const key = `${activeModelKey}:${JSON.stringify(round?.part_merges ?? [])}`;
   if (key !== loadedKey && projectId) {
+    const preserveView = activeModelKey === mergesKey;
     loadedKey = key;
-    selectPart(null);
+    mergesKey = activeModelKey;
+    viewer.select(null);
+    labelsBar.hidden = true;
     // 已生成贴图时展示贴图模型，否则展示顶点色装配结果
-    await viewer.load(
+    loadingModel = viewer.load(
       textured ? texturedModelUrl(projectId) : modelUrl(projectId),
-      false,
-      true,
+      preserveView,
+      !preserveView,
     );
+  }
+  const model = loadingModel;
+  if (model) {
+    try {
+      await model;
+    } catch (error) {
+      if (snapshot !== snap) return;
+      loadedKey = null;
+      toast(error instanceof Error ? error.message : String(error));
+      return;
+    } finally {
+      if (loadingModel === model) loadingModel = null;
+    }
+    if (snapshot !== snap) return;
   }
 
   renderLabels(snap);
@@ -553,9 +632,24 @@ completeBtn.addEventListener("click", () => void perform(async () => {
 finishBtn.addEventListener("click", () => exportBtn.click());
 
 retryBtn.addEventListener("click", () => void perform(async () => {
-  if (!projectId || !selectedPart) return;
-  await retryParts(projectId, [selectedPart]);
+  if (!projectId || !viewer.selection.size) return;
+  await retryParts(projectId, [...viewer.selection]);
   partCard.hidden = true;
+}));
+
+mergeBtn.addEventListener("click", () => void perform(async () => {
+  if (!snapshot || merging || viewer.selection.size < 2) return;
+  merging = true;
+  mergeBtn.disabled = true;
+  try {
+    const result = await mergeParts(snapshot, [...viewer.selection]);
+    if (result.project.id !== projectId) return;
+    await renderState(result.project);
+    if (projectId === result.project.id && !loadingModel) viewer.select(result.part_name);
+  } finally {
+    merging = false;
+    renderPartCard();
+  }
 }));
 
 recolorBtn.addEventListener("click", () => void perform(async () => {
@@ -564,11 +658,13 @@ recolorBtn.addEventListener("click", () => void perform(async () => {
   try {
     await recolorProject(projectId);
     recolorNonce += 1;
-    loadedKey = snapshot?.active_revision
-      ? `rev:${snapshot.active_round}:${snapshot.active_revision}:${recolorNonce}`
-      : loadedKey;
+    if (snapshot?.active_revision) {
+      mergesKey = `${projectId}:rev:${snapshot.active_round}:${snapshot.active_revision}:${recolorNonce}:`;
+      loadedKey = `${mergesKey}:${JSON.stringify(activeRound(snapshot)?.part_merges ?? [])}`;
+    }
     await viewer.load(modelUrl(projectId), true, false);
-    if (selectedPart) viewer.select(selectedPart);
+    if (snapshot) renderLabels(snapshot);
+    renderPartCard();
   } finally {
     recolorBtn.disabled = false;
   }
@@ -668,12 +764,11 @@ $("texture-confirm").addEventListener("click", () => void perform(async () => {
 }));
 
 isolateBtn.addEventListener("click", () => {
-  if (!selectedPart) return;
-  const isolated = viewer.isolate(selectedPart);
-  isolateBtn.textContent = isolated ? "退出隔离" : "隔离查看";
+  viewer.toggleIsolation();
+  renderPartCard();
 });
 
-$("part-close").addEventListener("click", () => selectPart(null));
+$("part-close").addEventListener("click", () => viewer.select(null));
 
 // ---------------- 对话调 Mask ----------------
 
@@ -810,6 +905,8 @@ $("reseg-confirm").addEventListener("click", () => void perform(async () => {
 const exportPop = $("export-pop");
 const exportForm = $<HTMLSelectElement>("export-form");
 const exportNote = $("export-note");
+const exportConfirm = $<HTMLButtonElement>("export-confirm");
+let exporting = false;
 
 exportBtn.addEventListener("click", () => {
   toggleActionPop(exportPop);
@@ -826,45 +923,50 @@ exportBtn.addEventListener("click", () => {
 exportForm.addEventListener("change", syncExportNote);
 
 function syncExportNote(): void {
-  if (exportForm.value === "single" && !selectedPart) {
-    exportNote.textContent = "请先在视口中点击选择一个部件";
+  const single = exportForm.value === "single";
+  const invalid = single && viewer.selection.size !== 1;
+  exportConfirm.disabled = exporting || invalid;
+  if (invalid) {
+    exportNote.textContent = "单部件导出需要恰好选中一个部件。";
     return;
   }
   const target =
-    exportForm.value === "single"
-      ? `将导出当前选中部件：${selectedPart}。`
+    single
+      ? `将导出当前选中部件「${partName.textContent}」。`
       : "导出使用装配位姿与当前视口颜色；分离位移不会写入文件。";
   exportNote.textContent = snapshot?.active_revision
     ? target
-    : `${target}当前尚未补全：部件在切口处是敞开的，也没有顶点色。`;
+    : `${target}当前尚未补全，部件切口仍敞开。`;
 }
 
 $("export-cancel").addEventListener("click", () => {
   exportPop.hidden = true;
 });
 
-$("export-confirm").addEventListener("click", () => void perform(async () => {
-  if (!projectId) return;
+exportConfirm.addEventListener("click", () => void perform(async () => {
+  if (!projectId || exporting) return;
   const form = exportForm.value;
-  if (form === "single" && !selectedPart) {
+  const part = form === "single" && viewer.selection.size === 1 ? viewer.selection.values().next().value : undefined;
+  if (form === "single" && part === undefined) {
     syncExportNote();
     return;
   }
-  const confirmBtn = $<HTMLButtonElement>("export-confirm");
-  confirmBtn.disabled = true;
-  confirmBtn.textContent = "导出中…";
+  exporting = true;
+  exportConfirm.disabled = true;
+  exportConfirm.textContent = "导出中…";
   try {
     const warning = await exportAndDownload(
       projectId,
       form,
       $<HTMLSelectElement>("export-format").value,
-      form === "single" ? selectedPart ?? undefined : undefined,
+      part,
     );
     exportPop.hidden = true;
     if (warning) toast(warning);
   } finally {
-    confirmBtn.disabled = false;
-    confirmBtn.textContent = "下载";
+    exporting = false;
+    exportConfirm.textContent = "下载";
+    syncExportNote();
   }
 }));
 

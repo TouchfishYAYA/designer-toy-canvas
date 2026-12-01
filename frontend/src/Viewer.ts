@@ -6,13 +6,17 @@ import { RGBELoader } from "three/addons/loaders/RGBELoader.js";
 export interface ViewerPart {
   name: string;
   mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+  color: THREE.Color;
+  vertexColorCss: string | null;
+  emissive: THREE.Color | null;
   basePosition: THREE.Vector3;
   direction: THREE.Vector3;
 }
 
 const EXPLODE_STRENGTH = 0.9;
-// 暖金自发光高亮：分割阶段部件是中性白，纯灰 emissive 会被色值截断看不见
-const HIGHLIGHT = new THREE.Color(0x8a6a2e);
+const HIGHLIGHT_TINT = new THREE.Color(0xffbf6b);
+const HIGHLIGHT_EMISSIVE = new THREE.Color(0x8a6a2e);
 
 function easeOutCubic(x: number): number {
   return 1 - Math.pow(1 - x, 3);
@@ -48,7 +52,7 @@ function nameUnit(name: string): THREE.Vector3 {
 
 export class Viewer {
   parts: ViewerPart[] = [];
-  onSelect: (name: string | null) => void = () => {};
+  onSelect: () => void = () => {};
 
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
@@ -60,13 +64,23 @@ export class Viewer {
   private hdriIntensity = 1;
   private hdriRotation = 0;
   private group: THREE.Group | null = null;
+  private loadVersion = 0;
   private radius = 1;
   private explodeT = 0;
   private wireframeOn = false;
-  private isolated: string | null = null;
+  private selected = new Set<string>();
+  private isolated = false;
   private anim: { from: number; to: number; start: number; duration: number } | null = null;
   private raycaster = new THREE.Raycaster();
   private downPos = new THREE.Vector2();
+
+  get isIsolated(): boolean {
+    return this.isolated;
+  }
+
+  get selection(): ReadonlySet<string> {
+    return this.selected;
+  }
 
   constructor(private container: HTMLElement) {
     this.camera = new THREE.PerspectiveCamera(50, 1, 0.01, 500);
@@ -104,7 +118,7 @@ export class Viewer {
     });
     this.renderer.domElement.addEventListener("pointerup", (e) => {
       // 区分点击与拖拽旋转
-      if (this.downPos.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) < 5) {
+      if (e.isPrimary && e.button === 0 && this.downPos.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) < 5) {
         this.pick(e);
       }
     });
@@ -114,16 +128,18 @@ export class Viewer {
 
   /** preserveView=true 时保留相机位置与当前分离程度（用于随机换色后重载）。 */
   async load(url: string, preserveView = false, autoExplode = true): Promise<ViewerPart[]> {
+    const version = ++this.loadVersion;
     const keptExplode = this.explodeT;
     if (this.group) {
       this.scene.remove(this.group);
       this.group = null;
     }
     this.parts = [];
-    this.isolated = null;
+    this.isolated = false;
     this.explodeT = 0;
 
     const gltf = await new GLTFLoader().loadAsync(url);
+    if (version !== this.loadVersion) return this.parts;
     this.group = gltf.scene;
     this.scene.add(this.group);
 
@@ -138,27 +154,22 @@ export class Viewer {
       // 高模预览 GLB 为性能考虑可能不携带 NORMAL；只在缺失时计算平滑顶点法线。
       // 不合并顶点，避免破坏 UV 接缝、材质边界和本应保留的硬边。
       if (!geom.getAttribute("normal")) geom.computeVertexNormals();
-      const orig = obj.material as THREE.MeshStandardMaterial;
-      if (orig && !Array.isArray(obj.material) && orig.map) {
-        // 带贴图的模型（models/texture 产物）保留原材质，仅配好线框叠加偏移
-        orig.flatShading = false;
-        orig.polygonOffset = true;
-        orig.polygonOffsetFactor = 1;
-        orig.polygonOffsetUnits = 1;
-        orig.needsUpdate = true;
-      } else {
-        obj.material = new THREE.MeshStandardMaterial({
+      const orig = obj.material;
+      // 每个部件独立高亮，即使原 GLB 共用贴图材质。
+      const material = (orig instanceof THREE.MeshStandardMaterial || orig instanceof THREE.MeshBasicMaterial) && orig.map
+        ? orig.clone()
+        : new THREE.MeshStandardMaterial({
           vertexColors: Boolean(geom.getAttribute("color")),
           color: 0xffffff,
           metalness: 0.05,
           roughness: 0.85,
-          flatShading: false,
-          // 面片略微后退，网格线叠加时不与表面 z-fighting
-          polygonOffset: true,
-          polygonOffsetFactor: 1,
-          polygonOffsetUnits: 1,
         });
-      }
+      if (material instanceof THREE.MeshStandardMaterial) material.flatShading = false;
+      // 面片略微后退，网格线叠加时不与表面 z-fighting。
+      material.polygonOffset = true;
+      material.polygonOffsetFactor = 1;
+      material.polygonOffsetUnits = 1;
+      obj.material = material;
       const box = new THREE.Box3().setFromObject(obj);
       const partCenter = box.getCenter(new THREE.Vector3());
       let direction = partCenter.sub(center);
@@ -167,10 +178,18 @@ export class Viewer {
       // 混入按部件名确定的球面分量：扁平模型的径向方向近似共面，
       // 纯径向位移会像“在一个平面上滑动”；混入后保证 XYZ 全方向分离。
       // 与 core/mesh_ops.explode_offsets 同公式（FNV-1a 种子）。
-      direction.addScaledVector(nameUnit(obj.name || `part_${idx}`), 0.5).normalize();
+      const name = obj.userData.name || obj.name || `part_${idx}`;
+      const colors = geom.getAttribute("color");
+      direction.addScaledVector(nameUnit(name), 0.5).normalize();
       this.parts.push({
-        name: obj.name || `part_${idx}`,
+        name,
         mesh: obj,
+        material,
+        color: material.color.clone(),
+        vertexColorCss: colors?.count
+          ? new THREE.Color(colors.getX(0), colors.getY(0), colors.getZ(0)).getStyle()
+          : null,
+        emissive: material instanceof THREE.MeshStandardMaterial ? material.emissive.clone() : null,
         basePosition: obj.position.clone(),
         direction,
       });
@@ -181,6 +200,7 @@ export class Viewer {
 
     if (preserveView) {
       this.setExplode(keptExplode);
+      this.setSelection(this.selected);
     } else {
       // 相机适配模型
       this.controls.target.copy(center);
@@ -277,27 +297,46 @@ export class Viewer {
     }
   }
 
-  select(name: string | null): void {
-    for (const p of this.parts) {
-      const mat = p.mesh.material as THREE.MeshStandardMaterial;
-      mat.emissive = p.name === name ? HIGHLIGHT.clone() : new THREE.Color(0x000000);
+  select(name: string | null, additive = false): void {
+    if (!additive) {
+      this.setSelection(name === null ? [] : [name]);
+    } else if (name !== null) {
+      const names = new Set(this.selected);
+      if (!names.delete(name)) names.add(name);
+      this.setSelection(names);
     }
-    this.onSelect(name);
   }
 
-  /** 只显示所选语义部件；再次调用同名或传 null 恢复全部。 */
-  isolate(name: string | null): boolean {
-    this.isolated = name && this.isolated !== name ? name : null;
-    for (const part of this.parts) {
-      part.mesh.visible = this.isolated === null || part.name === this.isolated;
+  setSelection(names: Iterable<string>): void {
+    const requested = new Set(names);
+    const selected = new Set(this.parts.filter((part) => requested.has(part.name)).map((part) => part.name));
+    if (this.isolated && (selected.size !== this.selected.size || [...selected].some((name) => !this.selected.has(name)))) {
+      this.toggleIsolation();
     }
-    return this.isolated !== null;
+    this.selected = selected;
+    for (const part of this.parts) {
+      const { material } = part;
+      const active = selected.has(part.name);
+      material.color.copy(part.color);
+      if (active) material.color.multiply(HIGHLIGHT_TINT);
+      if (material instanceof THREE.MeshStandardMaterial && part.emissive) {
+        material.emissive.copy(part.emissive);
+        if (active) material.emissive.add(HIGHLIGHT_EMISSIVE);
+      }
+    }
+    this.onSelect();
+  }
+
+  toggleIsolation(): void {
+    this.isolated = !this.isolated && this.selected.size > 0;
+    for (const part of this.parts) {
+      part.mesh.visible = !this.isolated || this.selected.has(part.name);
+    }
   }
 
   reset(): void {
     this.animateExplodeTo(0, 600);
     this.controls.reset();
-    this.isolate(null);
     this.select(null);
   }
 
@@ -315,11 +354,10 @@ export class Viewer {
       -((e.clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(ndc, this.camera);
-    const hits = this.raycaster.intersectObjects(
-      this.parts.map((p) => p.mesh),
-      false,
-    );
-    this.select(hits.length ? (hits[0].object as THREE.Mesh).name : null);
+    const visibleParts = this.parts.filter((part) => part.mesh.visible);
+    const [hit] = this.raycaster.intersectObjects(visibleParts.map((part) => part.mesh), false);
+    const name = visibleParts.find((part) => part.mesh === hit?.object)?.name ?? null;
+    this.select(name, e.ctrlKey || e.shiftKey);
   }
 
   private tick(): void {

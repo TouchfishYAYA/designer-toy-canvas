@@ -4,7 +4,7 @@
 流程：POST /api/projects（图 + 可选 hint/granularity/quality）
     quality=high/low：分别用 H/P 系列 image-to-model 控制面数，再 seg_type=model 分割
   → 不满意 POST /resegment（seg_type=model 重分割，基模不重建）
-  → POST /complete（mesh/complete + 随机顶点色）
+  → POST /complete（mesh/complete + 部件顶点色）
   → POST /retry（单件重补，颜色沿用 seed）→ /recolor → /export。
 """
 from __future__ import annotations
@@ -18,12 +18,13 @@ from pathlib import Path
 
 from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core import config, exporters, mesh_ops
 from core.errors import ExportError, TripoError
+from core.mask_colors import recolor_mask
 from core.pipeline_smart import (
     DEFAULT_HIGH_FACE_LIMIT,
     HIGH_FACE_LIMIT_MAX,
@@ -77,6 +78,12 @@ class ExportRequest(BaseModel):
 
 class RetryRequest(BaseModel):
     part_names: list[str]
+
+
+class MergePartsRequest(BaseModel):
+    part_names: list[str]
+    round_name: str
+    revision_name: str | None = None
 
 
 class MaskChatRequest(BaseModel):
@@ -160,11 +167,16 @@ def _active_round(data: dict) -> dict:
     return _round(data, data["active_round"])
 
 
+def _active_result(snap: dict) -> dict:
+    target = _active_round(snap)
+    return next((rev for rev in target.get("revisions", []) if rev["name"] == snap.get("active_revision")), target)
+
+
 def _segment_result(project: Project, round_name: str) -> SegmentRoundResult:
     item = dict(_round(project.snapshot(), round_name))
     item["round_name"] = item.pop("name")
     keys = SegmentRoundResult.__dataclass_fields__.keys()
-    return SegmentRoundResult(**{key: item[key] for key in keys})
+    return SegmentRoundResult(**{key: item[key] for key in keys if key in item})
 
 
 def _progress(project: Project):
@@ -267,8 +279,13 @@ def _run_mask_chat(
     失败时把错误作为一条消息写进对话流（带原指令供「重试」），而不是只弹一次 toast。
     """
     try:
+        snap = project.snapshot()
+        round_data = _active_round(snap) if snap.get("active_round") else {}
+        mask_context = _edited_mask_context(round_data)
         result = run_mask_generate(
-            project.workdir, message, _progress(project), retry=retry
+            project.workdir, message, _progress(project), retry=retry,
+            edited_mask_context=mask_context,
+            edited_mask=_round_mask(round_data) if mask_context else None,
         )
 
         def save(data):
@@ -561,7 +578,7 @@ def project_events(project_id: str):
 
 
 def _current_geometry(project: Project, snap: dict) -> Path:
-    """当前视图对应的几何：已补全取着色 viewer.glb，否则取当前分割轮次（中性）。"""
+    """当前视图对应的几何：优先取补全预览，否则取当前分割轮次预览。"""
     if snap.get("active_revision"):
         path = project.workdir / "viewer.glb"
         if path.is_file():
@@ -574,21 +591,168 @@ def _current_geometry(project: Project, snap: dict) -> Path:
     raise HTTPException(409, "模型尚未就绪")
 
 
+def _merge_color(parts: dict, names: list[str]) -> tuple[int, int, int] | None:
+    colors = [tuple(parts[name]["color"]) for name in names if name in parts and parts[name].get("color")]
+    return colors[0] if colors else None
+
+
+def _merged_group_colors(round_data: dict) -> dict[str, tuple[int, int, int]]:
+    parts = {part["name"]: part for part in round_data["parts"]}
+    colors = {}
+    for group in round_data.get("part_merges", []):
+        names = group["part_names"]
+        color = tuple(group["color"]) if group.get("color") else _merge_color(parts, names)
+        if color is not None:
+            colors[group["name"]] = color
+    return colors
+
+
+def _part_labels(round_data: dict) -> dict[str, str]:
+    aliases = round_data.get("part_labels") or {}
+    prompt_labels = {
+        "_".join(label.split()): label
+        for item in (round_data.get("prompt") or "").split(",")
+        if (label := item.strip())
+    }
+    labels = {}
+    for part in round_data["parts"]:
+        name = part["name"]
+        index = name.removeprefix("tripo_part_")
+        fallback = f"部件 {int(index) + 1}" if index != name and index.isdecimal() else name
+        labels[name] = aliases.get(name) or prompt_labels.get(name) or fallback
+    return labels
+
+
+def _edited_mask_context(round_data: dict) -> str | None:
+    groups = round_data.get("part_merges", [])
+    if not groups:
+        return None
+    labels = _part_labels(round_data)
+    group_colors = _merged_group_colors(round_data)
+    grouped = {name for group in groups for name in group["part_names"]}
+
+    def mask_color(color):
+        return f" (Mask color #{bytes(color).hex().upper()})" if color else ""
+
+    lines = [
+        f'- {labels[part["name"]]}{mask_color(part.get("color"))}'
+        for part in round_data["parts"] if part["name"] not in grouped
+    ]
+    for group in groups:
+        members = tuple(dict.fromkeys(labels.get(name, name) for name in group["part_names"]))
+        label = group.get("label") or " and ".join(members)
+        lines.append(
+            f"- {label}{mask_color(group_colors.get(group['name']))}, combined from {', '.join(members)}"
+        )
+    return "\n".join(dict.fromkeys(lines))
+
+
 @app.get("/api/projects/{project_id}/model")
 def project_model(project_id: str):
     project = _project(project_id)
-    path = _current_geometry(project, project.snapshot())
+    snap = project.snapshot()
+    path = _current_geometry(project, snap)
+    round_data = _active_round(snap)
+    groups = round_data.get("part_merges", [])
+    if groups:
+        parts = mesh_ops.load_parts(path)
+        parts = mesh_ops.merge_parts(parts, groups, _merged_group_colors(round_data))
+        glb = mesh_ops.combined_scene(parts).export(file_type="glb", include_normals=False)
+        return Response(glb, media_type="model/gltf-binary")
     return FileResponse(path, media_type="model/gltf-binary")
+
+
+@app.post("/api/projects/{project_id}/merge-parts")
+def merge_project_parts(project_id: str, req: MergePartsRequest):
+    project = _project(project_id)
+    selected = set(req.part_names)
+    if len(selected) < 2:
+        raise HTTPException(422, "请至少选中两个部件")
+    merged_name = ""
+
+    def save(data):
+        nonlocal merged_name
+        target = _active_round(data)
+        if (
+            data["status"] == "running"
+            or req.round_name != target["name"]
+            or req.revision_name != data.get("active_revision")
+        ):
+            raise HTTPException(409, "模型正在更新，请重新选择部件")
+        groups = target.get("part_merges", [])
+        active_parts = {part["name"]: part for part in _active_result(data).get("parts", [])}
+        known = set(active_parts)
+        by_group = {group["name"]: group for group in groups}
+        grouped = {name for group in groups for name in group["part_names"]}
+        visible = (known - grouped) | {
+            group["name"] for group in groups if known.intersection(group["part_names"])
+        }
+        if not selected.issubset(visible):
+            raise HTTPException(409, "选中的部件已变化，请重新选择")
+        next_id = target.get("next_merge_id", 1)
+        while f"merged_{next_id}" in known | grouped | by_group.keys():
+            next_id += 1
+        merged_name = f"merged_{next_id}"
+        members = list(dict.fromkeys(
+            member
+            for name in dict.fromkeys(req.part_names)
+            for member in (by_group[name]["part_names"] if name in by_group else [name])
+        ))
+        parts = {part["name"]: part for part in target["parts"]}
+        labels_by_part = _part_labels({**target, "parts": list((active_parts | parts).values())})
+        labels = [labels_by_part.get(name, name) for name in members]
+        member_names = set(members)
+        shared_mask_colors = {
+            tuple(part["color"]) for name, part in parts.items()
+            if name not in member_names and part.get("color")
+        }.intersection(
+            tuple(parts[name]["color"]) for name in members
+            if name in parts and parts[name].get("color")
+        )
+        if len(shared_mask_colors) > 1:
+            raise HTTPException(422, "多个 Mask 色块仍对应未选中的网格，请一并选中这些网格后再合并")
+        color = (
+            next(iter(shared_mask_colors), None)
+            or _merge_color(parts, members)
+            or _merge_color(active_parts, members)
+            or (255, 0, 0)
+        )
+        target["part_merges"] = [
+            *(group for group in groups if group["name"] not in selected),
+            {"name": merged_name, "part_names": members, "label": " and ".join(dict.fromkeys(labels)), "color": color},
+        ]
+        target["next_merge_id"] = next_id + 1
+
+    return {"project": project.mutate(save), "part_name": merged_name}
+
+
+def _round_mask(round_data: dict) -> Path | bytes | None:
+    path = Path(round_data.get("mask_image") or "")
+    if not path.is_file():
+        return None
+    colors = _merged_group_colors(round_data)
+    palette = {part["name"]: tuple(part["color"]) for part in round_data["parts"] if part.get("color")}
+    replacements = {
+        palette[name]: colors[group["name"]]
+        for group in round_data.get("part_merges", [])
+        if group["name"] in colors
+        for name in group["part_names"]
+        if name in palette and palette[name] != colors[group["name"]]
+    }
+    if replacements:
+        return recolor_mask(path, replacements, list(palette.values()))
+    return path
 
 
 @app.get("/api/projects/{project_id}/mask")
 def project_mask(project_id: str):
     """当前分割轮次的 mask 示意图。"""
-    snap = _project(project_id).snapshot()
-    path = Path(_active_round(snap).get("mask_image") or "")
-    if not path.is_file():
+    mask = _round_mask(_active_round(_project(project_id).snapshot()))
+    if mask is None:
         raise HTTPException(404, "mask 不可用")
-    return FileResponse(path)
+    if isinstance(mask, bytes):
+        return Response(mask, media_type="image/png")
+    return FileResponse(mask)
 
 
 # ---------------- 补全与重补 ----------------
@@ -608,11 +772,14 @@ def complete_project(project_id: str):
 @app.post("/api/projects/{project_id}/retry", status_code=202)
 def retry_parts(project_id: str, req: RetryRequest):
     project = _project(project_id)
-    names = list(dict.fromkeys(req.part_names))
-    if not names:
-        raise HTTPException(422, "part_names 至少需要一个部件名")
     snap = project.snapshot()
     target = _active_round(snap)
+    groups = {group["name"]: group["part_names"] for group in target.get("part_merges", [])}
+    names = list(dict.fromkeys(
+        name for selection in req.part_names for name in groups.get(selection, [selection])
+    ))
+    if not names:
+        raise HTTPException(422, "part_names 至少需要一个部件名")
     known = {part["name"] for part in target.get("parts", [])}
     if unknown := set(names) - known:
         raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
@@ -625,14 +792,6 @@ def retry_parts(project_id: str, req: RetryRequest):
 
 
 # ---------------- 智能 UV ----------------
-
-
-def _active_uv_target(snap: dict) -> dict:
-    target = _active_round(snap)
-    for rev in target.get("revisions", []):
-        if rev.get("name") == snap.get("active_revision"):
-            return rev
-    return target
 
 
 def _run_smart_uv(project: Project, bake: bool | None) -> None:
@@ -689,7 +848,7 @@ def smart_uv_project(project_id: str, req: SmartUvRequest):
 def uv_preview(project_id: str):
     """智能 UV 布局预览图（webp）。"""
     snap = _project(project_id).snapshot()
-    path = Path(_active_uv_target(snap).get("uv_render") or "")
+    path = Path(_active_result(snap).get("uv_render") or "")
     if not path.is_file():
         raise HTTPException(404, "尚未生成 UV 布局预览")
     return FileResponse(path, media_type="image/webp", filename=f"{project_id[:8]}_uv.webp")
@@ -700,11 +859,7 @@ def uv_preview(project_id: str):
 
 def _textured_glb(snap: dict) -> Path:
     """当前贴图产物：优先激活修订，未补全时取分割轮次自身的贴图。"""
-    target = _active_round(snap)
-    for rev in target.get("revisions", []):
-        if rev.get("name") == snap.get("active_revision"):
-            return Path(rev.get("textured_glb") or "")
-    return Path(target.get("textured_glb") or "")
+    return Path(_active_result(snap).get("textured_glb") or "")
 
 
 @app.post("/api/projects/{project_id}/texture", status_code=202)
@@ -748,6 +903,15 @@ def textured_model(project_id: str):
     path = _textured_glb(snap)
     if not path.is_file():
         raise HTTPException(404, "贴图模型尚未生成")
+    round_data = _active_round(snap)
+    groups = round_data.get("part_merges", [])
+    if groups:
+        parts = mesh_ops.load_parts(path)
+        parts = mesh_ops.merge_parts(parts, groups, _merged_group_colors(round_data))
+        glb = mesh_ops.combined_scene(parts).export(file_type="glb")
+        return Response(glb, media_type="model/gltf-binary", headers={
+            "Content-Disposition": f'attachment; filename="{project_id[:8]}_textured.glb"',
+        })
     return FileResponse(
         path, media_type="model/gltf-binary", filename=f"{project_id[:8]}_textured.glb"
     )
@@ -804,11 +968,15 @@ def recolor_project(project_id: str, req: RecolorRequest):
 
 @app.post("/api/projects/{project_id}/export")
 def export_project(project_id: str, req: ExportRequest):
-    """导出当前视图几何。分割完成即可导出；未补全时部件带开口且无顶点色。"""
+    """导出当前视图几何及其顶点色。分割完成即可导出。"""
     project = _project(project_id)
     snap = project.snapshot()
     source = _current_geometry(project, snap)
     parts = mesh_ops.load_parts(source)  # 已含顶点色（若有），导出为合拢几何
+    round_data = _active_round(snap)
+    groups = round_data.get("part_merges", [])
+    if groups:
+        parts = mesh_ops.merge_parts(parts, groups, _merged_group_colors(round_data))
     ext = "zip" if req.form == "parts" else req.format
     name = f"{project.id[:8]}_{req.form}"
     if req.part_name:

@@ -499,6 +499,7 @@ input:focus, select:focus { border-color: var(--accent); }
   display: flex;
   align-items: center;
   gap: 10px;
+  width: max-content;
   max-width: min(860px, calc(100vw - 40px));
   padding: 8px 12px;
   background: var(--panel);
@@ -515,22 +516,36 @@ input:focus, select:focus { border-color: var(--accent); }
   flex-shrink: 0;
 }
 #mask-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
-#label-chips { display: flex; flex-wrap: wrap; gap: 6px; overflow-x: auto; }
+#label-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 100px;
+  padding: 2px;
+  overflow: auto;
+}
 .label-chip {
   padding: 5px 13px;
   font-size: 12px;
   letter-spacing: 0.5px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: rgba(236, 229, 204, 0.06);
-  color: var(--muted);
+  color: var(--text);
   white-space: nowrap;
 }
-.label-chip.linked { color: var(--text); border-color: var(--border); }
-.label-chip.active {
-  background: rgba(201, 167, 106, 0.2);
-  border-color: rgba(201, 167, 106, 0.55);
-  color: #e6cf9e;
+.label-chip[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-deep);
+}
+.label-chip[aria-pressed="mixed"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.label-chip:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
 }
 
 /* ---------- 底部操作条 ---------- */
@@ -592,7 +607,7 @@ input:focus, select:focus { border-color: var(--accent); }
   flex-shrink: 0;
 }
 .part-meta { margin: 8px 0 12px; font-size: 12px; color: var(--muted); }
-.part-actions { display: flex; gap: 8px; }
+.part-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* ---------- 对话调 Mask ---------- */
 
