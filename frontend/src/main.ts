@@ -293,9 +293,12 @@ function renderPartCard(): void {
       ? `rgb(${color[0]}, ${color[1]}, ${color[2]})`
       : viewer.parts.find((part) => part.name === name)?.vertexColorCss ?? "rgb(128, 128, 128)";
   }
-  retryBtn.hidden = !snapshot.active_revision;
+  // Tripo 允许直接对 mesh/segment 结果指定部件补全，无需先整体补全。
+  retryBtn.hidden = !snapshot.active_round;
   retryBtn.disabled = snapshot.status === "running" || parts.length !== count;
-  retryBtn.textContent = count > 1 ? "重补所选部件" : "重补此部件";
+  retryBtn.textContent = snapshot.active_revision
+    ? (count > 1 ? "重补所选部件" : "重补此部件")
+    : (count > 1 ? "补全所选部件" : "补全此部件");
   mergeBtn.hidden = count < 2;
   mergeBtn.disabled = merging || snapshot.status === "running" || parts.length !== count;
   isolateBtn.textContent = viewer.isIsolated ? "退出隔离" : "隔离查看";

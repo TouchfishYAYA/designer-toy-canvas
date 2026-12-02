@@ -9,6 +9,10 @@ Windows：
 ```powershell
 copy .env.example .env
 pip install -r requirements.txt
+cd frontend
+npm install
+npm run build
+cd ..
 uvicorn backend.smart_app.main:app --reload --port 8000
 ```
 

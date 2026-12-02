@@ -783,8 +783,6 @@ def retry_parts(project_id: str, req: RetryRequest):
     known = {part["name"] for part in target.get("parts", [])}
     if unknown := set(names) - known:
         raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
-    if not target.get("revisions"):
-        raise HTTPException(409, "请先执行智能补全")
     threading.Thread(
         target=_run_completion, args=(project, target["name"], names), daemon=True
     ).start()

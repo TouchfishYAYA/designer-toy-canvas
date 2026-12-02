@@ -792,9 +792,13 @@ def _run_completion(
         if not part_names:
             raise ValueError("part_names 不能为空")
         previous_revision = revisions[-1] if revisions else None
+        # API 允许直接对 mesh/segment 任务指定部件。没有整体补全修订时，
+        # 以分割结果作为底稿；已有修订时继续沿用上一版，保留其他部件的补全结果。
         previous = Path(previous_revision["assembled_glb"]) if previous_revision else None
         if previous is None or not previous.exists():
-            raise ValueError("单部件重补前必须先运行 run_complete_all")
+            previous = Path(segment_round.segment_glb)
+        if not previous.exists():
+            raise ValueError(f"找不到部件组装基线: {previous}")
         base_parts = mesh_ops.load_parts(previous)
         assembled_parts = mesh_ops.replace_parts(base_parts, completed_parts, part_names)
 
