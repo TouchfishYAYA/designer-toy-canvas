@@ -13,6 +13,9 @@ import {
   recolorProject,
   resegmentProject,
   retryParts,
+  superComplete,
+  applySuperResult,
+  superArtifactUrl,
   saveApiKey,
   saveProxy,
   segmentWithMask,
@@ -24,6 +27,7 @@ import {
   type PartInfo,
   type ProjectSnapshot,
   type SegmentRound,
+  type SuperPlacement,
 } from "./api";
 import { Viewer } from "./Viewer";
 
@@ -81,6 +85,13 @@ const partSwatch = $("part-swatch");
 const isolateBtn = $<HTMLButtonElement>("isolate-btn");
 const mergeBtn = $<HTMLButtonElement>("merge-btn");
 const retryBtn = $<HTMLButtonElement>("retry-btn");
+const superBtn = $<HTMLButtonElement>("super-complete-btn");
+const superHistory = document.createElement("button");
+superHistory.className = "ghost small";
+superHistory.textContent = "超级补全结果";
+superHistory.hidden = true;
+actionBar.appendChild(superHistory);
+let superSubmitting = false;
 const progressOverlay = $("progress-overlay");
 const progressFill = $("progress-fill");
 const progressMessage = $("progress-message");
@@ -294,12 +305,16 @@ function renderPartCard(): void {
       : viewer.parts.find((part) => part.name === name)?.vertexColorCss ?? "rgb(128, 128, 128)";
   }
   // Tripo 允许直接对 mesh/segment 结果指定部件补全，无需先整体补全。
-  retryBtn.hidden = !snapshot.active_round;
+  retryBtn.hidden = count !== 1 || !snapshot.active_round;
   retryBtn.disabled = snapshot.status === "running" || parts.length !== count;
   retryBtn.textContent = snapshot.active_revision
-    ? (count > 1 ? "重补所选部件" : "重补此部件")
-    : (count > 1 ? "补全所选部件" : "补全此部件");
+    ? "重补此部件"
+    : "补全此部件";
   mergeBtn.hidden = count < 2;
+  superBtn.hidden = count !== 1;
+  superViewSource.hidden = count !== 1;
+  superViewSource.disabled = superSubmitting || snapshot.status === "running";
+  superBtn.disabled = superSubmitting || snapshot.status === "running" || parts.length !== count || (superViewSource.value === "ai" && !activeRound(snapshot)?.mask_image);
   mergeBtn.disabled = merging || snapshot.status === "running" || parts.length !== count;
   isolateBtn.textContent = viewer.isIsolated ? "退出隔离" : "隔离查看";
 }
@@ -388,12 +403,22 @@ function renderProgress(snap: ProjectSnapshot): void {
 }
 
 async function renderState(snap: ProjectSnapshot): Promise<void> {
+  const previousSnapshot = snapshot;
   snapshot = snap;
   uploadCard.hidden = true;
   const phase = derivePhase(snap);
   renderPhase(phase);
   renderProgress(snap);
   renderMaskChat(snap);
+  renderSuperResults(snap);
+  const previousResults = previousSnapshot?.super_completions?.length ?? 0;
+  if (previousSnapshot && snap.status === "success" && (snap.super_completions?.length ?? 0) > previousResults) {
+    const latest = snap.super_completions?.[snap.super_completions.length - 1];
+    if (latest) {
+      superResults.value = latest.id;
+      void showSuperResult();
+    }
+  }
 
   const completed = Boolean(snap.active_revision);
   // 分割完成即可导出，未补全的部件切口仍敞开。
@@ -418,7 +443,13 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   const activeModelKey = `${snap.id}:${modelKey}`;
   const key = `${activeModelKey}:${JSON.stringify(round?.part_merges ?? [])}`;
   if (key !== loadedKey && projectId) {
-    const preserveView = activeModelKey === mergesKey;
+    const preserveView = activeModelKey === mergesKey || (revision?.completion_mode === "super" && mergesKey?.startsWith(`${snap.id}:`) === true);
+    // A placed result is previewed assembled; do not retain exploded offsets on apply.
+    if (revision?.completion_mode === "super" && activeModelKey !== mergesKey) {
+      viewer.setExplode(0);
+      explodeSlider.value = "0";
+      explodeVal.textContent = "0%";
+    }
     loadedKey = key;
     mergesKey = activeModelKey;
     viewer.select(null);
@@ -427,7 +458,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
     loadingModel = viewer.load(
       textured ? texturedModelUrl(projectId) : modelUrl(projectId),
       preserveView,
-      !preserveView,
+      !preserveView && revision?.completion_mode !== "super",
     );
   }
   const model = loadingModel;
@@ -635,9 +666,192 @@ completeBtn.addEventListener("click", () => void perform(async () => {
 finishBtn.addEventListener("click", () => exportBtn.click());
 
 retryBtn.addEventListener("click", () => void perform(async () => {
-  if (!projectId || !viewer.selection.size) return;
+  if (!projectId || viewer.selection.size !== 1) return;
   await retryParts(projectId, [...viewer.selection]);
   partCard.hidden = true;
+}));
+
+const superOverlay = $("super-overlay");
+const superResults = $<HTMLSelectElement>("super-results");
+const superShowOthers = $<HTMLButtonElement>("super-show-others");
+const superViewSource = $<HTMLSelectElement>("super-view-source");
+superViewSource.addEventListener("change", renderPartCard);
+let superViewer: Viewer | null = null;
+let superResultsKey = "";
+let superPlacementKey = "";
+let superLoadedViewKey = "";
+let superPreviewRequest = 0;
+let superPreviewTimer = 0;
+let superPreviewReady = false;
+const superPlacementFields = $<HTMLFieldSetElement>("super-placement");
+const placementInputs = (kind: string) => [...superPlacementFields.querySelectorAll<HTMLInputElement>(`[data-placement="${kind}"]`)];
+const defaultPlacement = (): SuperPlacement => ({ offset: [0, 0, 0], rotation: [0, 0, 0], scale: 1 });
+
+function readSuperPlacement(): SuperPlacement {
+  for (const input of superPlacementFields.querySelectorAll<HTMLInputElement>("input")) {
+    if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) throw new Error("请填写有效的位置、角度和大小数值");
+  }
+  return {
+    offset: placementInputs("offset").map(input => input.valueAsNumber / 100) as [number, number, number],
+    rotation: placementInputs("rotation").map(input => input.valueAsNumber) as [number, number, number],
+    scale: $<HTMLInputElement>("super-scale").valueAsNumber / 100,
+  };
+}
+
+function writeSuperPlacement(value: SuperPlacement): void {
+  placementInputs("offset").forEach((input, i) => { input.value = String(value.offset[i] * 100); });
+  placementInputs("rotation").forEach((input, i) => { input.value = String(value.rotation[i]); });
+  $<HTMLInputElement>("super-scale").value = String(value.scale * 100);
+  updatePlacementOutputs();
+}
+
+function updatePlacementOutputs(): void {
+  for (const input of superPlacementFields.querySelectorAll<HTMLInputElement>("input")) {
+    const output = input.nextElementSibling;
+    if (!(output instanceof HTMLOutputElement)) continue;
+    output.value = `${input.value}${input.id === "super-scale" || input.dataset.placement === "offset" ? "%" : "°"}`;
+  }
+}
+
+async function showSuperResult(preserveView = false): Promise<void> {
+  if (!projectId || !superResults.value) return;
+  window.clearTimeout(superPreviewTimer);
+  const requestId = ++superPreviewRequest;
+  superPreviewReady = false;
+  superOverlay.hidden = false;
+  const image = superArtifactUrl(projectId, superResults.value, "image");
+  $<HTMLImageElement>("super-image").src = image;
+  const result = snapshot?.super_completions?.find(item => item.id === superResults.value);
+  $("super-comparison").hidden = !result?.comparison;
+  if (result?.comparison) {
+    $<HTMLImageElement>("super-comparison-image").src = superArtifactUrl(projectId, superResults.value, "comparison");
+    $("super-comparison-info").textContent = `估计投影轮廓交并比（IoU）：${(result.comparison.iou * 100).toFixed(1)}%`;
+    $<HTMLAnchorElement>("super-comparison-source").href = superArtifactUrl(projectId, superResults.value, "comparison-source");
+    $<HTMLAnchorElement>("super-comparison-report").href = superArtifactUrl(projectId, superResults.value, "comparison-report");
+  }
+  $("super-comparison-error").hidden = !result?.comparison_error;
+  $("super-comparison-error").textContent = result?.comparison_error ?? "";
+  $("super-crop-download").hidden = !result?.crop_json;
+  $<HTMLAnchorElement>("super-crop-download").href = superArtifactUrl(projectId, superResults.value, "crop");
+  const canPlace = result?.round_name === snapshot?.active_round;
+  superPlacementFields.disabled = !canPlace;
+  superShowOthers.disabled = !canPlace;
+  $("super-input-caption").textContent = result?.view_source === "direct"
+    ? "直接使用截取的 Mask 建模"
+    : result?.view_source
+      ? `${result.view_source === "ai" ? "AI 推测" : "模型渲染"} · 左上正面 / 右上左侧 / 左下背面 / 右下右侧`
+    : "本次建模输入（单视图）";
+  $<HTMLAnchorElement>("super-image-download").href = image;
+  $<HTMLAnchorElement>("super-model-download").href = superArtifactUrl(projectId, superResults.value, "model");
+  $("super-error").hidden = true;
+  const revision = snapshot ? activeRound(snapshot)?.revisions.find(rev => rev.name === snapshot?.active_revision) : null;
+  const placementKey = `${projectId}:${superResults.value}:${snapshot?.active_revision}`;
+  if (superPlacementKey !== placementKey) {
+    writeSuperPlacement(revision?.super_result_id === superResults.value ? revision.alignment?.placement ?? defaultPlacement() : defaultPlacement());
+    superPlacementKey = placementKey;
+  }
+  $<HTMLButtonElement>("super-apply").disabled = true;
+  $("super-apply").textContent = "更新预览…";
+  superViewer ??= new Viewer($("super-viewport"));
+  try {
+    const placement = readSuperPlacement();
+    const artifact = canPlace ? (superShowOthers.getAttribute("aria-pressed") === "true" ? "scene" : "placed") : "model";
+    // Both visibility modes share the assembled scene's camera framing.
+    const viewKey = `${placementKey}:${canPlace ? "scene" : "model"}`;
+    let keepCamera = preserveView && superLoadedViewKey === viewKey;
+    if (!keepCamera && artifact === "placed") {
+      await superViewer.load(superArtifactUrl(projectId, superResults.value, "scene", placement), false, false);
+      if (requestId !== superPreviewRequest) return;
+      keepCamera = true;
+    }
+    const model = superArtifactUrl(projectId, superResults.value, artifact, placement);
+    await superViewer.load(model, keepCamera, false);
+    if (requestId !== superPreviewRequest) return;
+    superLoadedViewKey = viewKey;
+    superPreviewReady = true;
+    const applied = revision?.super_result_id === superResults.value && JSON.stringify(revision.alignment?.placement) === JSON.stringify(placement);
+    $<HTMLButtonElement>("super-apply").disabled = !canPlace || applied || snapshot?.status === "running";
+    $("super-apply").textContent = !canPlace ? "请切换到对应分割轮次" : applied ? "已应用到场景" : "应用到场景";
+  } catch (error) {
+    if (requestId !== superPreviewRequest) return;
+    $("super-apply").textContent = "应用到场景";
+    $("super-error").textContent = error instanceof Error ? error.message : String(error);
+    $("super-error").hidden = false;
+  }
+}
+
+function queueSuperPreview(): void {
+  superPreviewReady = false;
+  ++superPreviewRequest;
+  $<HTMLButtonElement>("super-apply").disabled = true;
+  superShowOthers.setAttribute("aria-pressed", "true");
+  superShowOthers.textContent = "隐藏其他部件";
+  window.clearTimeout(superPreviewTimer);
+  superPreviewTimer = window.setTimeout(() => void showSuperResult(true), 250);
+}
+superPlacementFields.addEventListener("input", () => {
+  updatePlacementOutputs();
+  queueSuperPreview();
+});
+$("super-placement-reset").addEventListener("click", () => {
+  writeSuperPlacement(defaultPlacement());
+  queueSuperPreview();
+});
+
+function renderSuperResults(snap: ProjectSnapshot): void {
+  const results = snap.super_completions ?? [];
+  superHistory.hidden = !results.length;
+  const key = `${snap.id}:${results.map(item => item.id).join(",")}`;
+  if (key === superResultsKey) return;
+  superResultsKey = key;
+  superResults.replaceChildren(...results.map((item, index) => new Option(`${index + 1}. ${item.label}`, item.id)));
+  if (results.length) superResults.value = results[results.length - 1].id;
+}
+
+superBtn.addEventListener("click", () => void perform(async () => {
+  if (!snapshot || viewer.selection.size !== 1 || superSubmitting || snapshot.status === "running") return;
+  superSubmitting = true;
+  renderPartCard();
+  try {
+    const source = superViewSource.value;
+    if (source !== "ai" && source !== "model" && source !== "direct") throw new Error("无效的建模来源");
+    await superComplete(snapshot, [...viewer.selection], source);
+    if (projectId) receiveSnapshot(await getProject(projectId));
+  } finally {
+    superSubmitting = false;
+    renderPartCard();
+  }
+}));
+superHistory.addEventListener("click", () => void showSuperResult());
+superResults.addEventListener("change", () => void showSuperResult());
+superShowOthers.addEventListener("click", () => {
+  const enabled = superShowOthers.getAttribute("aria-pressed") !== "true";
+  superShowOthers.setAttribute("aria-pressed", String(enabled));
+  superShowOthers.textContent = enabled ? "隐藏其他部件" : "显示其他部件";
+  void showSuperResult(true);
+});
+$("super-close").addEventListener("click", () => {
+  window.clearTimeout(superPreviewTimer);
+  ++superPreviewRequest;
+  superOverlay.hidden = true;
+});
+$("super-apply").addEventListener("click", () => void perform(async () => {
+  if (!projectId || !superResults.value || !superPreviewReady) return;
+  const button = $<HTMLButtonElement>("super-apply");
+  button.disabled = true;
+  superPlacementFields.disabled = true;
+  superResults.disabled = true;
+  superShowOthers.disabled = true;
+  try {
+    const updated = await applySuperResult(projectId, superResults.value, readSuperPlacement());
+    superOverlay.hidden = true;
+    await renderState(updated);
+  } finally {
+    button.disabled = false;
+    superPlacementFields.disabled = false;
+    superResults.disabled = false;
+    superShowOthers.disabled = false;
+  }
 }));
 
 mergeBtn.addEventListener("click", () => void perform(async () => {

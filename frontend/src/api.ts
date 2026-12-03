@@ -8,6 +8,8 @@ export interface PartInfo {
 }
 
 export interface Revision {
+  super_result_id?: string;
+  alignment?: { placement?: SuperPlacement };
   name: string;
   task_id: string;
   part_names: string[] | null;
@@ -62,6 +64,8 @@ export interface MaskChat {
 }
 
 export interface ProjectSnapshot {
+  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: "ai" | "model" | "direct";
+    comparison?: { iou: number }; comparison_error?: string; crop_json?: string | null }[];
   id: string;
   name: string;
   status: "running" | "success" | "failed";
@@ -158,6 +162,27 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
     body: JSON.stringify({ part_names: partNames }),
   });
 }
+
+export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: "ai" | "model" | "direct" = "ai"): Promise<void> {
+  await request(`/api/projects/${project.id}/super-complete`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource }),
+  });
+}
+
+export interface SuperPlacement {
+  offset: [number, number, number];
+  rotation: [number, number, number];
+  scale: number;
+}
+
+export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop", placement?: SuperPlacement): string =>
+  `/api/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
+
+export const applySuperResult = (projectId: string, resultId: string, placement: SuperPlacement): Promise<ProjectSnapshot> =>
+  request(`/api/projects/${projectId}/super-completions/${resultId}/apply`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(placement),
+  });
 
 export function mergeParts(
   project: ProjectSnapshot, partNames: string[],

@@ -834,6 +834,12 @@ def _run_completion(
         "parts": [part.info() for part in assembled_parts],
         "credits": float(cmp.get("credits_consumed") or 0),
     }
+    if part_names is not None and previous_revision and previous_revision.get("local_assembly"):
+        revision["local_assembly"] = True
+        revision["replacement_sources"] = {
+            name: members for name, members in previous_revision.get("replacement_sources", {}).items()
+            if name not in part_names
+        }
     revisions.append(revision)
     manifest["active_round"] = segment_round.round_name
     manifest["viewer_glb"] = str(viewer_glb)
@@ -994,6 +1000,9 @@ def run_texture(
         # 已重展 UV 时贴到新布局，避免 /models/texture 再走旧 UV。
         progress("texture", 5, "上传智能 UV 模型")
         source = client.upload_file(smart_uv_glb)
+    elif revision and target.get("local_assembly"):
+        progress("texture", 5, "上传重新组装的模型")
+        source = client.upload_file(target["assembled_glb"])
     elif revision:
         # 补全任务 id 可直接作贴图输入，部件结构保留
         source = target["task_id"]

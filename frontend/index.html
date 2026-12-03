@@ -170,6 +170,12 @@
           <button id="merge-btn" class="primary small" hidden>合并部件</button>
           <button id="isolate-btn" class="ghost small">隔离查看</button>
           <button id="retry-btn" class="ghost small" hidden>重补此部件</button>
+          <select id="super-view-source" class="small" aria-label="建模来源" title="AI 推测会生成多视图；模型渲染保留当前形状；直接使用 Mask 会跳过多视图推测">
+            <option value="ai">AI 推测多视图</option>
+            <option value="model">当前模型渲染多视图</option>
+            <option value="direct">直接使用 Mask 建模</option>
+          </select>
+          <button id="super-complete-btn" class="primary small" title="用多视图 Mask 重新生成模型，完成后打开预览（消耗建模积分）">超级补全</button>
         </div>
       </aside>
 
@@ -271,6 +277,55 @@
       </div>
 
       <!-- mask 放大 -->
+      <div id="super-overlay" hidden>
+        <div class="super-card">
+          <div class="row">
+            <b>超级补全 · 独立模型</b>
+            <select id="super-results" aria-label="超级补全结果"></select>
+            <button id="super-close" class="ghost small">关闭</button>
+          </div>
+          <p class="hint">先预览，再应用。开启“显示其他部件”后，可在右侧调整位置、旋转和大小；应用时保留预览中的调整。</p>
+          <div class="super-content">
+            <div><img id="super-image" alt="用于建模的 Mask 视图" /><p id="super-input-caption" class="hint">本次建模输入</p>
+              <details id="super-comparison" hidden>
+                <summary>查看轮廓叠加（估计视角）</summary>
+                <img id="super-comparison-image" alt="红色为原 Mask 独有区域，蓝色为模型投影独有区域，绿色为重合区域" style="width:100%" />
+                <p id="super-comparison-info" class="hint"></p>
+                <p class="hint">红：仅原 Mask；蓝：仅模型投影；绿：重合。估计正交视角，不是原相机；二维重合不代表三维形状或场景位置正确。</p>
+                <a id="super-comparison-source" download>下载原画布叠加图</a>
+                <a id="super-comparison-report" download>下载对比参数</a>
+              </details>
+              <p id="super-comparison-error" class="hint" hidden></p>
+              <a id="super-crop-download" download hidden>下载裁剪信息</a>
+            </div>
+            <div class="super-preview">
+              <div id="super-viewport"></div>
+              <div class="super-preview-controls">
+                <button id="super-show-others" class="ghost small" type="button" aria-pressed="false">显示其他部件</button>
+                <fieldset id="super-placement">
+                  <legend>对齐微调</legend>
+                  <span class="hint">位置（部件尺寸 %）</span>
+                  <div class="super-placement-row">
+                    <label>X<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="X 位置百分比" /><output>0%</output></label>
+                    <label>Y<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="Y 位置百分比" /><output>0%</output></label>
+                    <label>Z<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="Z 位置百分比" /><output>0%</output></label>
+                  </div>
+                  <span class="hint">旋转（度）</span>
+                  <div class="super-placement-row">
+                    <label>X<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="X 旋转角度" /><output>0°</output></label>
+                    <label>Y<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="Y 旋转角度" /><output>0°</output></label>
+                    <label>Z<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="Z 旋转角度" /><output>0°</output></label>
+                  </div>
+                  <label>大小（%）<input id="super-scale" type="range" min="25" max="300" value="100" step="1" /><output id="super-scale-value">100%</output></label>
+                  <button id="super-placement-reset" class="ghost small" type="button">重置微调</button>
+                </fieldset>
+              </div>
+            </div>
+          </div>
+          <p id="super-error" class="error" hidden></p>
+          <div class="row buttons"><button id="super-apply" class="primary small">应用到场景</button><a id="super-image-download" class="ghost btn-link" download>下载 Mask 预览 PNG</a><a id="super-model-download" class="primary btn-link" download>下载模型 GLB</a></div>
+        </div>
+      </div>
       <div id="mask-overlay" hidden>
         <img id="mask-full" alt="分割 mask" />
         <div class="row buttons">

@@ -44,6 +44,13 @@ html, body {
     var(--bg);
 }
 #viewport canvas { display: block; }
+.selection-marquee {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  background: rgba(201, 167, 106, 0.18);
+}
 
 /* ---------- 顶栏 ---------- */
 
@@ -608,6 +615,21 @@ input:focus, select:focus { border-color: var(--accent); }
 }
 .part-meta { margin: 8px 0 12px; font-size: 12px; color: var(--muted); }
 .part-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#super-overlay { position: fixed; inset: 0; z-index: 60; background: #000b; display: grid; place-items: center; }
+.super-card { width: min(1000px, 94vw); max-height: 95vh; overflow: auto; padding: 20px; border: 1px solid var(--border); border-radius: 16px; background: #23251b; }
+.super-card .row b { white-space: nowrap; }
+.super-content { display: grid; grid-template-columns: 25% 1fr; gap: 12px; }
+#super-image { width: 100%; background: white; border-radius: 8px; }
+#super-viewport { height: min(60vh, 520px); min-width: 0; }
+.super-preview { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
+.super-preview-controls { display: flex; flex-direction: column; justify-content: center; gap: 12px; width: 184px; }
+.super-preview-controls button { white-space: nowrap; }
+#super-placement { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.super-placement-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+#super-placement label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; min-width: 0; }
+#super-placement input[type="range"] { width: 100%; min-width: 0; accent-color: #f0a35b; cursor: ew-resize; }
+#super-placement output { color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; min-height: 1.2em; }
+@media (max-width: 700px) { .super-content { grid-template-columns: minmax(0, 1fr); } #super-image { max-height: 150px; object-fit: contain; } }
 
 /* ---------- 对话调 Mask ---------- */
 

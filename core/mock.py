@@ -80,6 +80,20 @@ class MockTripoClient:
     def image_to_model(self, image, **kwargs) -> str:
         return self._new_task("image_to_model", 20.0)
 
+    def image_to_multiview(self, image) -> str:
+        task_id = self._new_task("image_to_multiview", 3.0)
+        task = self._tasks[task_id]
+        task["output"] = {"generate_multiview_image": {
+            view + "_view_url": f"mock://{task_id}/{view}.png"
+            for view in ("front", "left", "back", "right")
+        }}
+        for url in task["output"]["generate_multiview_image"].values():
+            self._artifacts[url] = None
+        return task_id
+
+    def multiview_to_model(self, inputs, **kwargs) -> str:
+        return self._new_task("multiview_to_model", 20.0)
+
     def image_to_image(self, image, prompt, **kwargs) -> str:
         """模拟图生图：输出一张 mask 候选 PNG。"""
         task_id = f"task_mock_{uuid.uuid4().hex[:10]}"
@@ -183,13 +197,8 @@ class MockTripoClient:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-            # 1×1 RGBA PNG；预览内容本身不参与管线测试。
-            dest.write_bytes(
-                base64.b64decode(
-                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
-                    "AAAADUlEQVR42mNk+M/wHwAF/gL+X8X7WQAAAABJRU5ErkJggg=="
-                )
-            )
+            from PIL import Image
+            Image.new("RGB", (8, 8), (255, 0, 0)).save(dest)
         else:
             scene = build_robot_scene(self._artifacts.get(url))
             scene.export(dest)  # 后缀 .glb 决定格式

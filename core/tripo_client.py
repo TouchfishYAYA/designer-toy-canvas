@@ -172,6 +172,14 @@ class TripoClient:
         )
         return data["task_id"]
 
+    def image_to_multiview(self, image: str) -> str:
+        return self._post_json("/generation/image-to-multiview", {"input": image})["task_id"]
+
+    def multiview_to_model(self, inputs: list[dict], model: str = "v3.1-20260211", **extra) -> str:
+        return self._post_json(
+            "/generation/multiview-to-model", {"inputs": inputs, "model": model, **extra}
+        )["task_id"]
+
     def image_to_image(
         self,
         image: str,

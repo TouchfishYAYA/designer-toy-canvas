@@ -73,6 +73,8 @@ export class Viewer {
   private anim: { from: number; to: number; start: number; duration: number } | null = null;
   private raycaster = new THREE.Raycaster();
   private downPos = new THREE.Vector2();
+  private marquee: { pointerId: number; start: THREE.Vector2; end: THREE.Vector2; moved: boolean; controlsEnabled: boolean; additive: boolean; baseSelection: Set<string> } | null = null;
+  private selectionBox = document.createElement("div");
 
   get isIsolated(): boolean {
     return this.isolated;
@@ -96,6 +98,8 @@ export class Viewer {
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
+    this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
+    this.controls.mouseButtons.MIDDLE = THREE.MOUSE.PAN;
 
     this.scene.add(new THREE.HemisphereLight(0xfff7e8, 0x4a4433, 1.1));
     const key = new THREE.DirectionalLight(0xfff3dc, 1.6);
@@ -113,6 +117,59 @@ export class Viewer {
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
 
+    this.selectionBox.className = "selection-marquee";
+    this.selectionBox.hidden = true;
+    document.body.appendChild(this.selectionBox);
+    const canvas = this.renderer.domElement;
+    // Reserve left drag for selection before OrbitControls handles it.
+    canvas.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0 || e.pointerType === "touch") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.marquee = {
+        pointerId: e.pointerId, start: new THREE.Vector2(e.clientX, e.clientY),
+        end: new THREE.Vector2(e.clientX, e.clientY), moved: false,
+        controlsEnabled: this.controls.enabled, additive: e.shiftKey || e.ctrlKey,
+        baseSelection: e.shiftKey || e.ctrlKey ? new Set(this.selected) : new Set(),
+      };
+      this.controls.enabled = false;
+      canvas.setPointerCapture(e.pointerId);
+    }, true);
+    canvas.addEventListener("pointermove", (e) => {
+      const drag = this.marquee;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const rect = canvas.getBoundingClientRect();
+      drag.end.set(THREE.MathUtils.clamp(e.clientX, rect.left, rect.right), THREE.MathUtils.clamp(e.clientY, rect.top, rect.bottom));
+      drag.moved ||= drag.start.distanceTo(drag.end) >= 5;
+      this.selectionBox.hidden = !drag.moved;
+      Object.assign(this.selectionBox.style, {
+        left: `${Math.min(drag.start.x, drag.end.x)}px`, top: `${Math.min(drag.start.y, drag.end.y)}px`,
+        width: `${Math.abs(drag.start.x - drag.end.x)}px`, height: `${Math.abs(drag.start.y - drag.end.y)}px`,
+      });
+      if (drag.moved) this.selectRectangle(drag.start, drag.end, drag.baseSelection);
+    }, true);
+    canvas.addEventListener("pointerup", (e) => {
+      const drag = this.marquee;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (drag.moved) {
+        // The last pointermove may not have fired at the final coordinates.
+        const rect = canvas.getBoundingClientRect();
+        drag.end.set(THREE.MathUtils.clamp(e.clientX, rect.left, rect.right), THREE.MathUtils.clamp(e.clientY, rect.top, rect.bottom));
+        this.selectRectangle(drag.start, drag.end, drag.baseSelection);
+        this.endMarquee();
+      } else {
+        this.endMarquee();
+        this.pick(e, drag.additive);
+      }
+    }, true);
+    canvas.addEventListener("pointercancel", () => this.endMarquee());
+    canvas.addEventListener("lostpointercapture", () => this.endMarquee());
+    window.addEventListener("blur", () => this.endMarquee());
+
     this.renderer.domElement.addEventListener("pointerdown", (e) => {
       this.downPos.set(e.clientX, e.clientY);
     });
@@ -128,6 +185,7 @@ export class Viewer {
 
   /** preserveView=true 时保留相机位置与当前分离程度（用于随机换色后重载）。 */
   async load(url: string, preserveView = false, autoExplode = true): Promise<ViewerPart[]> {
+    this.endMarquee();
     const version = ++this.loadVersion;
     const keptExplode = this.explodeT;
     if (this.group) {
@@ -347,7 +405,65 @@ export class Viewer {
     }
   }
 
-  private pick(e: PointerEvent): void {
+  private endMarquee(): void {
+    const drag = this.marquee;
+    if (!drag) return;
+    this.marquee = null;
+    this.selectionBox.hidden = true;
+    this.controls.enabled = drag.controlsEnabled;
+    const canvas = this.renderer.domElement;
+    if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+  }
+
+  /** Add visible parts only when every triangle is fully inside the selection frustum. */
+  private selectRectangle(start: THREE.Vector2, end: THREE.Vector2, baseSelection = this.selected): void {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const left = (Math.min(start.x, end.x) - rect.left) / rect.width * 2 - 1;
+    const right = (Math.max(start.x, end.x) - rect.left) / rect.width * 2 - 1;
+    const top = 1 - (Math.min(start.y, end.y) - rect.top) / rect.height * 2;
+    const bottom = 1 - (Math.max(start.y, end.y) - rect.top) / rect.height * 2;
+    if (right - left < 1e-6 || top - bottom < 1e-6) return;
+    this.scene.updateMatrixWorld(true);
+    this.camera.updateMatrixWorld(true);
+    const crop = new THREE.Matrix4().set(
+      2 / (right - left), 0, 0, -(right + left) / (right - left),
+      0, 2 / (top - bottom), 0, -(top + bottom) / (top - bottom),
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    );
+    const frustum = new THREE.Frustum().setFromProjectionMatrix(
+      crop.multiply(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse),
+    );
+    const names = new Set(baseSelection);
+    for (const part of this.parts) {
+      if (part.mesh.visible && this.allTrianglesInside(part.mesh, frustum)) names.add(part.name);
+    }
+    this.setSelection(names);
+  }
+
+  private allTrianglesInside(mesh: THREE.Mesh, frustum: THREE.Frustum): boolean {
+    const geometry = mesh.geometry as THREE.BufferGeometry;
+    const positions = geometry.getAttribute("position");
+    if (!positions || positions.count === 0) return false;
+    const index = geometry.getIndex();
+    const point = new THREE.Vector3();
+    const inside = (vertexIndex: number): boolean => {
+      point.fromBufferAttribute(positions, vertexIndex).applyMatrix4(mesh.matrixWorld);
+      return frustum.containsPoint(point);
+    };
+    if (index) {
+      for (let i = 0; i + 2 < index.count; i += 3) {
+        if (!inside(index.getX(i)) || !inside(index.getX(i + 1)) || !inside(index.getX(i + 2))) return false;
+      }
+    } else {
+      for (let i = 0; i + 2 < positions.count; i += 3) {
+        if (!inside(i) || !inside(i + 1) || !inside(i + 2)) return false;
+      }
+    }
+    return true;
+  }
+
+  private pick(e: PointerEvent, additive = e.ctrlKey || e.shiftKey): void {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(
       ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -357,11 +473,11 @@ export class Viewer {
     const visibleParts = this.parts.filter((part) => part.mesh.visible);
     const [hit] = this.raycaster.intersectObjects(visibleParts.map((part) => part.mesh), false);
     const name = visibleParts.find((part) => part.mesh === hit?.object)?.name ?? null;
-    this.select(name, e.ctrlKey || e.shiftKey);
+    this.select(name, additive);
   }
 
   private tick(): void {
-    if (this.anim) {
+    if (this.anim && !this.marquee) {
       const { from, to, start, duration } = this.anim;
       const k = Math.min((performance.now() - start) / duration, 1);
       this.explodeT = from + (to - from) * easeOutCubic(k);
@@ -369,7 +485,7 @@ export class Viewer {
       if (k >= 1) this.anim = null;
       this.onExplodeChanged(this.explodeT);
     }
-    this.controls.update();
+    if (!this.marquee) this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
 
