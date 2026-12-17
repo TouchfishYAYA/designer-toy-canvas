@@ -16,6 +16,7 @@ services:
       TRIPO_MOCK: "0"
       JOBS_DIR: /app/jobs
       POSE_WEIGHTS_DIR: /app/pose-weights
+      FOREST_BACKGROUND_PATH: /app/frontend/dist/forest-stage.jpg
       HOME: /tmp
       YOLO_CONFIG_DIR: /tmp/ultralytics
       OMP_NUM_THREADS: "2"
