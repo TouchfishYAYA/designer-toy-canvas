@@ -1,3 +1,4 @@
+import { storageName } from "./workspace";
 import "./workflow.css";
 import {
   approveSuperReference, cancelProject, getProject, modelUrl, planWorkflow, readProjectImage, recentProjects, superReferenceUrl,
@@ -19,7 +20,7 @@ type WorkflowNode = { id: string; kind: NodeKind; x: number; y: number; values: 
 type Run = { controller: AbortController; locked: Set<string>; current?: string; queue: Set<string>; workflow: boolean };
 type Graph = { namedPorts?: boolean; nodes: WorkflowNode[]; edges: Edge[]; pending?: Record<string, string>; images?: Record<string, string>; results?: Record<string, ProjectOutput> };
 type NodeState = { phase: "running" | "success" | "failed" | "cancelled"; message: string };
-const STORAGE_KEY = "separate-model.workflow.v2";
+const STORAGE_KEY = storageName("separate-model.workflow.v2");
 const WIDTH = 2400;
 const HEIGHT = 1400;
 const NODE_WIDTH = 208;

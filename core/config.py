@@ -24,6 +24,7 @@ def _load_settings():
 _load_settings()
 
 # 密钥仅属于发起请求的浏览器。旧版 .env 中的 Key 不作为默认值。
+PLATFORM_GATE = os.getenv("WORKBENCH_PLATFORM_GATE", "0") == "1"
 TRIPO_MOCK = os.getenv("TRIPO_MOCK", "0").strip() == "1"
 TRIPO_REGIONS = {"cn": "https://openapi.tripo3d.com/v3", "intl": "https://openapi.tripo3d.ai/v3"}
 TRIPO_CHAT_MODEL = os.getenv("TRIPO_CHAT_MODEL", "").strip() or "gpt-6-astra"
@@ -34,6 +35,7 @@ TRIPO_PROXY = os.getenv("TRIPO_PROXY", "").strip()
 class TripoSession:
     region: str = "cn"
     key: str = field(default="", repr=False)
+    workspace: str = ""
 
     @property
     def base_url(self) -> str:

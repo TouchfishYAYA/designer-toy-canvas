@@ -28,7 +28,7 @@ class PoseFlowTest(unittest.TestCase):
         self.client = TestClient(main.app)
         self.tripo = mock.MockTripoClient()
         for module, attr, value in [
-            (main, "PROJECTS", jobstore.ProjectStore()), (main, "SMART_JOBS_DIR", self.root),
+            (main, "PROJECTS", jobstore.ProjectStore()),
             (jobstore, "SMART_JOBS_DIR", self.root), (config, "TRIPO_MOCK", True),
             (mock, "_SLEEP_PER_TICK", 0), (pose_views, "make_client", lambda: self.tripo),
             (pipeline_smart, "make_client", lambda: self.tripo),

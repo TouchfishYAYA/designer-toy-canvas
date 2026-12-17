@@ -1,3 +1,4 @@
+import { storageName } from "./workspace";
 import type { NodeOutput } from "./workflowNodes";
 
 export type LocalOutput = Extract<NodeOutput, { port: "image" | "rig" | "posed" }>;
@@ -6,7 +7,7 @@ export type LocalOutput = Extract<NodeOutput, { port: "image" | "rig" | "posed" 
 // the browser, including any edits made to a generated Mask.
 async function imageStore<T>(mode: IDBTransactionMode, op: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const open = indexedDB.open("separate-model.workflow", 1);
+    const open = indexedDB.open(storageName("separate-model.workflow"), 1);
     open.onupgradeneeded = () => open.result.createObjectStore("images");
     open.onsuccess = () => resolve(open.result);
     open.onerror = () => reject(open.error);

@@ -479,7 +479,7 @@ async function loadUpstream(){
   if(!/^[a-f0-9]{32}$/i.test(upstreamProject))throw Error('上游项目 ID 无效');
   setBusy(true,'正在读取上游模型…');
   try{
-    const response=await fetch(`/api/projects/${upstreamProject}/model`);
+    const response=await fetch(`../api/projects/${upstreamProject}/model`);
     if(!response.ok)throw Error(`无法读取上游模型（HTTP ${response.status}）`);
     const file=new File([await response.blob()],`${upstreamProject.slice(0,8)}.glb`);
     setBusy(false);

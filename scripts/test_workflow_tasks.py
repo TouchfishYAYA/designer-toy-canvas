@@ -19,7 +19,6 @@ class WorkflowTasks(unittest.TestCase):
         self.store = jobstore.ProjectStore()
         for module, attr, value in [
             (main, "PROJECTS", self.store),
-            (main, "SMART_JOBS_DIR", self.root),
             (jobstore, "SMART_JOBS_DIR", self.root),
         ]:
             change = patch.object(module, attr, value)

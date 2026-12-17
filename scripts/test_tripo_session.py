@@ -36,7 +36,7 @@ class TripoSessionTest(unittest.TestCase):
         for module, name, value in (
             (config, "TRIPO_MOCK", False), (config, "ENV_FILE", self.root / ".env"),
             (config, "resolve_proxy", lambda: None), (jobstore, "SMART_JOBS_DIR", self.root),
-            (main, "SMART_JOBS_DIR", self.root), (main, "PROJECTS", jobstore.ProjectStore()),
+            (main, "PROJECTS", jobstore.ProjectStore()),
         ):
             replacement = patch.object(module, name, value)
             replacement.start()

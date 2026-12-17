@@ -1,3 +1,4 @@
+import { apiRoot } from "./workspace";
 /** 智能分割后端 API 客户端（/api 由 Vite 代理或同源后端伺服）。 */
 
 import { tripoFetch } from "./tripoSession";
@@ -160,13 +161,13 @@ export async function createProject(
   fd.append("generate_only", String(options.generateOnly ?? false));
   fd.append("texture_pbr", String(options.texturePbr ?? true));
   fd.append("texture_quality", options.textureQuality ?? "detailed");
-  const result = await tripoRequest<{ project_id: string }>("/api/projects", { method: "POST", body: fd });
+  const result = await tripoRequest<{ project_id: string }>(apiRoot + "/projects", { method: "POST", body: fd });
   return result.project_id;
 }
 
 /** 重新智能分割：换提示词/粒度，对同一基模重分割。 */
 export async function resegmentProject(projectId: string, options: SegmentOptions): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/resegment`, {
+  await tripoRequest(`${apiRoot}/projects/${projectId}/resegment`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ hint: options.hint ?? null, granularity: options.granularity }),
@@ -174,11 +175,11 @@ export async function resegmentProject(projectId: string, options: SegmentOption
 }
 
 export async function completeProject(projectId: string): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/complete`, { method: "POST" });
+  await tripoRequest(`${apiRoot}/projects/${projectId}/complete`, { method: "POST" });
 }
 
 export async function retryParts(projectId: string, partNames: string[]): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/retry`, {
+  await tripoRequest(`${apiRoot}/projects/${projectId}/retry`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ part_names: partNames }),
@@ -186,14 +187,14 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
 }
 
 export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: SuperViewSource = "ai", prompt = ""): Promise<void> {
-  await tripoRequest(`/api/projects/${project.id}/super-complete`, {
+  await tripoRequest(`${apiRoot}/projects/${project.id}/super-complete`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource, prompt }),
   });
 }
 
 export const superReferenceUrl = (project: string, reference: string): string =>
-  `/api/projects/${project}/super-reference/${reference}`;
+  `${apiRoot}/projects/${project}/super-reference/${reference}`;
 
 export const approveSuperReference = (project: string, reference: string): Promise<{ ok: boolean }> =>
   request(`${superReferenceUrl(project, reference)}/approve`, { method: "POST" });
@@ -205,17 +206,17 @@ export interface SuperPlacement {
 }
 
 export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop", placement?: SuperPlacement): string =>
-  `/api/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
+  `${apiRoot}/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
 
 export const applySuperResult = (projectId: string, resultId: string, placement: SuperPlacement): Promise<ProjectSnapshot> =>
-  request(`/api/projects/${projectId}/super-completions/${resultId}/apply`, {
+  request(`${apiRoot}/projects/${projectId}/super-completions/${resultId}/apply`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(placement),
   });
 
 export function mergeParts(
   project: ProjectSnapshot, partNames: string[],
 ): Promise<{ project: ProjectSnapshot; part_name: string }> {
-  return request(`/api/projects/${project.id}/merge-parts`, {
+  return request(`${apiRoot}/projects/${project.id}/merge-parts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -226,7 +227,7 @@ export function mergeParts(
 
 export async function recolorProject(projectId: string, seed?: number): Promise<PartInfo[]> {
   const result = await request<{ parts: PartInfo[]; seed: number }>(
-    `/api/projects/${projectId}/recolor`,
+    `${apiRoot}/projects/${projectId}/recolor`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -237,18 +238,18 @@ export async function recolorProject(projectId: string, seed?: number): Promise<
 }
 
 export const getProject = (projectId: string, signal?: AbortSignal): Promise<ProjectSnapshot> =>
-  request(`/api/projects/${projectId}`, { signal });
+  request(`${apiRoot}/projects/${projectId}`, { signal });
 
 export type TaskRecord = Pick<ProjectSnapshot, "id" | "stage" | "status" | "progress" | "message"> & {
   updated: number; output: "base" | "model" | "image" | "front" | "back"; stopping: boolean; has_input: boolean;
 };
 
-export const recentProjects = (): Promise<TaskRecord[]> => request("/api/projects");
+export const recentProjects = (): Promise<TaskRecord[]> => request(apiRoot + "/projects");
 export const cancelProject = (id: string): Promise<{ status: string }> =>
-  request(`/api/projects/${id}/cancel`, { method: "POST", keepalive: true });
+  request(`${apiRoot}/projects/${id}/cancel`, { method: "POST", keepalive: true });
 
 export async function readProjectImage(id: string, mask = false): Promise<File> {
-  const response = await fetch(`/api/projects/${id}/input-image${mask ? "?mask=true" : ""}`);
+  const response = await fetch(`${apiRoot}/projects/${id}/input-image${mask ? "?mask=true" : ""}`);
   if (!response.ok) throw new Error("无法读取历史参考图");
   const blob = await response.blob();
   const ext = blob.type.split("/")[1] || "png";
@@ -256,7 +257,7 @@ export async function readProjectImage(id: string, mask = false): Promise<File> 
 }
 
 export const forkProject = (projectId: string): Promise<ProjectSnapshot> =>
-  request(`/api/projects/${projectId}/fork`, { method: "POST" });
+  request(`${apiRoot}/projects/${projectId}/fork`, { method: "POST" });
 
 export type CanvasAction =
   | { action: "reset" | "show_all" | "complete" | "smart_uv" | "apply_mask" }
@@ -270,7 +271,7 @@ export type CanvasAction =
 export function instructCanvas(
   projectId: string, message: string, parts: { name: string; label: string }[], selection: string[],
 ): Promise<CanvasAction> {
-  return tripoRequest(`/api/projects/${projectId}/canvas-agent`, {
+  return tripoRequest(`${apiRoot}/projects/${projectId}/canvas-agent`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, parts, selection }),
@@ -285,7 +286,7 @@ export type WorkflowPlan = { message: string; operations: WorkflowOperation[] };
 
 export function planWorkflow(message: string, nodes: { id: string; kind: string }[],
   edges: { source: string; target: string; slot?: string }[], catalog: Record<string, unknown>): Promise<WorkflowPlan> {
-  return tripoRequest("/api/workflow-agent", {
+  return tripoRequest(apiRoot + "/workflow-agent", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, nodes, edges, catalog }),
   });
@@ -296,24 +297,24 @@ export function subscribeProject(
   onSnapshot: (snap: ProjectSnapshot) => void,
   onError?: () => void,
 ): () => void {
-  const source = new EventSource(`/api/projects/${projectId}/events`);
+  const source = new EventSource(`${apiRoot}/projects/${projectId}/events`);
   source.onmessage = (event) => onSnapshot(JSON.parse(event.data) as ProjectSnapshot);
   if (onError) source.onerror = onError;
   return () => source.close();
 }
 
 export const modelUrl = (projectId: string): string =>
-  `/api/projects/${projectId}/model?t=${Date.now()}`;
+  `${apiRoot}/projects/${projectId}/model?t=${Date.now()}`;
 export const maskUrl = (projectId: string): string =>
-  `/api/projects/${projectId}/mask?t=${Date.now()}`;
+  `${apiRoot}/projects/${projectId}/mask?t=${Date.now()}`;
 export const maskCandidateUrl = (projectId: string, index: number): string =>
-  `/api/projects/${projectId}/mask-candidate/${index}`;
+  `${apiRoot}/projects/${projectId}/mask-candidate/${index}`;
 
 export async function createImageMask(image: File, message: string): Promise<string> {
   const body = new FormData();
   body.append("image", image);
   body.append("message", message);
-  const response = await tripoRequest<{ project_id: string }>("/api/image-mask", { method: "POST", body });
+  const response = await tripoRequest<{ project_id: string }>(apiRoot + "/image-mask", { method: "POST", body });
   return response.project_id;
 }
 
@@ -322,11 +323,11 @@ export async function createPoseView(side: "front" | "back", appearance: File, g
   body.append("appearance", appearance);
   body.append("guide", guide);
   body.append("analyze", String(analyze));
-  return (await tripoRequest<{ project_id: string }>(`/api/pose/views/${side}`, { method: "POST", body })).project_id;
+  return (await tripoRequest<{ project_id: string }>(`${apiRoot}/pose/views/${side}`, { method: "POST", body })).project_id;
 }
 
 export async function readPoseView(id: string, side: string): Promise<File> {
-  const response = await fetch(`/api/projects/${id}/view`);
+  const response = await fetch(`${apiRoot}/projects/${id}/view`);
   if (!response.ok) throw new Error("无法读取生成的角色视图");
   return new File([await response.blob()], side + ".png", { type: "image/png" });
 }
@@ -337,7 +338,7 @@ export async function createMultiview(front: File, back: File, faces: number) {
   body.append("back", back);
   body.append("face_limit", String(faces));
   body.append("confirmed", "true");
-  return (await tripoRequest<{ project_id: string }>("/api/pose/multiview", { method: "POST", body })).project_id;
+  return (await tripoRequest<{ project_id: string }>(apiRoot + "/pose/multiview", { method: "POST", body })).project_id;
 }
 
 export async function readMaskCandidate(id: string, candidate: number): Promise<File> {
@@ -346,9 +347,9 @@ export async function readMaskCandidate(id: string, candidate: number): Promise<
   return new File([await response.blob()], "generated-mask.png", { type: "image/png" });
 }
 export const texturedModelUrl = (projectId: string): string =>
-  `/api/projects/${projectId}/textured-model?t=${Date.now()}`;
+  `${apiRoot}/projects/${projectId}/textured-model?t=${Date.now()}`;
 export const uvPreviewUrl = (projectId: string): string =>
-  `/api/projects/${projectId}/uv-preview?t=${Date.now()}`;
+  `${apiRoot}/projects/${projectId}/uv-preview?t=${Date.now()}`;
 
 export interface TextureOptions {
   /** 输出 PBR 材质（金属度/粗糙度贴图）。 */
@@ -362,7 +363,7 @@ export async function smartUvProject(
   projectId: string,
   bake?: boolean,
 ): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/smart-uv`, {
+  await tripoRequest(`${apiRoot}/projects/${projectId}/smart-uv`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ bake: bake ?? null }),
@@ -374,7 +375,7 @@ export async function textureProject(
   projectId: string,
   options: TextureOptions,
 ): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/texture`, {
+  await tripoRequest(`${apiRoot}/projects/${projectId}/texture`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pbr: options.pbr, texture_quality: options.quality }),
@@ -387,7 +388,7 @@ export async function maskChat(
   message: string,
   retry = false,
 ): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/mask-chat`, {
+  await tripoRequest(`${apiRoot}/projects/${projectId}/mask-chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, retry }),
@@ -396,11 +397,11 @@ export async function maskChat(
 
 /** 用最新 Mask 候选作 ref_image 重新分割当前基模。 */
 export async function segmentWithMask(projectId: string): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/segment-with-mask`, { method: "POST" });
+  await tripoRequest(`${apiRoot}/projects/${projectId}/segment-with-mask`, { method: "POST" });
 }
 
 export async function segmentWithUploadedMask(projectId: string): Promise<void> {
-  await tripoRequest(`/api/projects/${projectId}/segment-uploaded-mask`, { method: "POST" });
+  await tripoRequest(`${apiRoot}/projects/${projectId}/segment-uploaded-mask`, { method: "POST" });
 }
 
 /** 导出并触发浏览器下载；返回可选的服务端警告文案。 */
@@ -412,7 +413,7 @@ export async function exportAndDownload(
   signal?: AbortSignal,
 ): Promise<string | null> {
   const send = format === "fbx" ? tripoFetch : fetch;
-  const resp = await send(`/api/projects/${projectId}/export`, {
+  const resp = await send(`${apiRoot}/projects/${projectId}/export`, {
     method: "POST",
     signal,
     headers: { "Content-Type": "application/json" },
@@ -440,4 +441,4 @@ export async function exportAndDownload(
   return warning ? decodeURIComponent(warning) : null;
 }
 
-export const getSettings = (): Promise<Settings> => request("/api/settings");
+export const getSettings = (): Promise<Settings> => request(apiRoot + "/settings");

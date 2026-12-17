@@ -1,3 +1,4 @@
+import { base } from "./workspace";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -111,7 +112,7 @@ export class Viewer {
     (this.groundGrid.material as THREE.Material).opacity = 0.5;
     this.groundGrid.visible = false;
     this.scene.add(this.groundGrid);
-    void this.loadHdri("/hdr/venice_sunset_1k.hdr").catch((error) => {
+    void this.loadHdri(base + "hdr/venice_sunset_1k.hdr").catch((error) => {
       console.warn("HDRI 加载失败，将使用基础灯光", error);
     });
 

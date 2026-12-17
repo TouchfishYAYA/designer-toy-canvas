@@ -1,3 +1,4 @@
+import { storageName } from "../src/workspace";
 // Pose Studio's IndexedDB pattern, scoped to a workbench node. Store large blobs
 // separately so rotating the camera never rewrites a model or photo.
 import type { Editor } from "./editor";
@@ -26,7 +27,7 @@ export type PoseDraft = {
 let connection: Promise<IDBDatabase> | undefined;
 function db() {
   return connection ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("separate-model.workflow.pose", 1);
+    const request = indexedDB.open(storageName("separate-model.workflow.pose"), 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore("drafts");
       request.result.createObjectStore("assets");

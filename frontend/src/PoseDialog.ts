@@ -1,3 +1,4 @@
+import { base } from "./workspace";
 import type { RigOutput } from "./workflowNodes";
 import { readDraft, writeDraft } from "../pose/drafts";
 
@@ -14,7 +15,7 @@ export function openPoseDialog(root: HTMLElement, id: string, source?: File, sig
   const status = dialog.querySelector("span")!;
   const frame = document.createElement("iframe");
   frame.title = "三维姿态编辑器";
-  frame.src = "/pose/index.html";
+  frame.src = base + "pose/index.html";
   dialog.querySelector("button")!.onclick = () => dialog.close();
   const events = new AbortController();
   const close = () => dialog.close();

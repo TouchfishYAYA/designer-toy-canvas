@@ -1,7 +1,8 @@
+import { apiRoot, storageName, workspace } from "./workspace";
 /** Keys stay out of canvas state, URLs, localStorage and IndexedDB. */
 export type TripoRegion = "cn" | "intl";
 type Credential = { region: TripoRegion; key: string };
-const SESSION_KEY = "workbench.tripo.session";
+const SESSION_KEY = storageName("workbench.tripo.session");
 const keys = new Map<TripoRegion, string>();
 const remembered = new Set<TripoRegion>();
 let active: TripoRegion = "cn";
@@ -35,8 +36,9 @@ export function tripoFetch(url: string, init: RequestInit, credential = current(
   const headers = new Headers(init.headers);
   if (credential) {
     const target = new URL(url, location.href);
-    if (!globalThis.isSecureContext || target.origin !== location.origin || !target.pathname.startsWith("/api/"))
+    if (!globalThis.isSecureContext || target.origin !== location.origin || !target.pathname.startsWith(apiRoot + "/"))
       throw Error("请通过 HTTPS 或本机地址使用 Tripo 密钥");
+    if (workspace) headers.set("X-Workbench-Scope", workspace);
     headers.set("Authorization", "Bearer " + credential.key);
     headers.set("X-Tripo-Region", credential.region);
   }
@@ -46,7 +48,7 @@ export function tripoFetch(url: string, init: RequestInit, credential = current(
 export async function verifyTripo(region: TripoRegion, input: string, remember: boolean, signal: AbortSignal) {
   const key = input.trim() || keys.get(region);
   if (!validKey(key)) throw Error("请填写所选站点的 Tripo API Key，不能包含空格或换行");
-  const response = await tripoFetch("/api/settings/verify", { method: "POST", signal }, { region, key });
+  const response = await tripoFetch(apiRoot + "/settings/verify", { method: "POST", signal }, { region, key });
   const result = await response.json().catch(() => null);
   if (!response.ok || typeof result?.balance !== "number")
     throw Error(result?.detail || "无法验证 Tripo 密钥，请检查站点与网络");

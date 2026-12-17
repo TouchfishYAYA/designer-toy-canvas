@@ -1,3 +1,4 @@
+import { base } from "./workspace";
 import { getProject, maskCandidateUrl, maskUrl, modelUrl, superArtifactUrl, texturedModelUrl, uvPreviewUrl, type CanvasAction } from "./api";
 import { Viewer } from "./Viewer";
 import { MaskEditor } from "./MaskEditor";
@@ -410,7 +411,7 @@ export class NodePreview {
     if (!editor) {
       const frame = document.createElement("iframe");
       frame.title = "划线切割与燕尾榫编辑器";
-      const url = new URL("/dovetail/index.html", location.origin);
+      const url = new URL(base + "dovetail/index.html", location.origin);
       url.searchParams.set("embed", "workflow");
       if (project) url.searchParams.set("project", project);
       const controller = new AbortController();

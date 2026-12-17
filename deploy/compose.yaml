@@ -1,0 +1,44 @@
+name: designer-toy
+services:
+  workbench:
+    image: designer-toy-workbench:${RELEASE:?set the Git revision}
+    build:
+      context: ..
+      args:
+        WORKBENCH_BASE: /designer-toy/
+    init: true
+    user: "10001:10001"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8775:8000"
+    environment:
+      WORKBENCH_PLATFORM_GATE: "1"
+      TRIPO_MOCK: "0"
+      JOBS_DIR: /app/jobs
+      POSE_WEIGHTS_DIR: /app/pose-weights
+      HOME: /tmp
+      YOLO_CONFIG_DIR: /tmp/ultralytics
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+    volumes:
+      - /data/designer-toy-canvas/jobs:/app/jobs
+      - /data/designer-toy-canvas/weights:/app/pose-weights:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=768m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 5g
+    cpus: 3
+    pids_limit: 256
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

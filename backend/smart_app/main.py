@@ -55,7 +55,7 @@ from core.pipeline_smart import (
 
 from . import canvas_agent, pose, workflow_agent
 from .tripo_session import TripoSessionMiddleware, job_thread
-from .jobstore import PROJECTS, SMART_JOBS_DIR, Project
+from .jobstore import PROJECTS, Project, project_root
 
 app = FastAPI(title="smart-segment")
 app.include_router(pose.router)
@@ -722,7 +722,7 @@ def segment_with_mask(project_id: str):
 def recent_projects():
     """List local task metadata only, including jobs created before canvas tracking."""
     items = []
-    for path in SMART_JOBS_DIR.glob("*/project.json"):
+    for path in project_root().glob("*/project.json"):
         project_id = path.parent.name
         if not re.fullmatch(r"[0-9a-f]{32}", project_id):
             continue
@@ -1516,7 +1516,8 @@ def health():
 
 @app.get("/api/settings")
 def get_settings():
-    return {"mock": config.TRIPO_MOCK, "chat_model": config.TRIPO_CHAT_MODEL}
+    return {"mock": config.TRIPO_MOCK, "chat_model": config.TRIPO_CHAT_MODEL,
+            "workspace": config.tripo_session().workspace}
 
 
 @app.post("/api/settings/verify")

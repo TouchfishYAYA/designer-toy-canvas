@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import queue
 import shutil
 import threading
@@ -15,6 +16,13 @@ from pathlib import Path
 from core import config
 
 SMART_JOBS_DIR = config.JOBS_DIR / "smart"
+
+
+def project_root() -> Path:
+    scope = config.tripo_session().workspace
+    if config.PLATFORM_GATE and not scope:
+        raise RuntimeError("平台工作区未经验证")
+    return SMART_JOBS_DIR / scope if scope else SMART_JOBS_DIR
 
 
 @dataclass
@@ -109,12 +117,12 @@ class Project:
 
 class ProjectStore:
     def __init__(self):
-        self._projects: dict[str, Project] = {}
+        self._projects: dict[Path, Project] = {}
         self._lock = threading.Lock()
 
     def create(self, name: str | None = None) -> Project:
         project_id = uuid.uuid4().hex
-        workdir = SMART_JOBS_DIR / project_id
+        workdir = project_root() / project_id
         workdir.mkdir(parents=True, exist_ok=False)
         project = Project(
             project_id,
@@ -136,15 +144,17 @@ class ProjectStore:
         )
         project.save()
         with self._lock:
-            self._projects[project_id] = project
+            self._projects[workdir] = project
         return project
 
     def get(self, project_id: str) -> Project | None:
+        if not re.fullmatch(r"[a-f0-9]{32}", project_id):
+            return None
+        workdir = project_root() / project_id
         with self._lock:
-            project = self._projects.get(project_id)
+            project = self._projects.get(workdir)
         if project is not None:
             return project
-        workdir = SMART_JOBS_DIR / project_id
         path = workdir / "project.json"
         if not path.exists():
             return None
@@ -154,7 +164,7 @@ class ProjectStore:
             return None
         project = Project(project_id, workdir, data)
         with self._lock:
-            existing = self._projects.setdefault(project_id, project)
+            existing = self._projects.setdefault(workdir, project)
         if existing is project:
             existing.reconcile_interrupted()
         return existing
@@ -162,7 +172,7 @@ class ProjectStore:
     def fork(self, source: Project) -> Project:
         """Copy a settled project so downstream workflow branches can edit independently."""
         project_id = uuid.uuid4().hex
-        workdir = SMART_JOBS_DIR / project_id
+        workdir = project_root() / project_id
 
         roots = [str(source.workdir)]
 
@@ -203,7 +213,7 @@ class ProjectStore:
                 shutil.rmtree(workdir, ignore_errors=True)
                 raise
         with self._lock:
-            self._projects[project_id] = project
+            self._projects[workdir] = project
         return project
 
 

@@ -1,3 +1,4 @@
+import { apiRoot } from "../src/workspace";
 import { drawDetection, type Detection } from "./detection-preview";
 import { prepareReference, FULL_CROP } from "./src/lib/imagePose/reference";
 import { observation } from "./editor";
@@ -11,7 +12,7 @@ export async function detectAction(file: File, crop = FULL_CROP, signal?: AbortS
   const data = new FormData();
   data.append("image", blob, "pose.png");
   const timeout = AbortSignal.timeout(180000);
-  const response = await fetch("/api/pose/detect", {
+  const response = await fetch(apiRoot + "/pose/detect", {
     method: "POST", body: data, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) {
