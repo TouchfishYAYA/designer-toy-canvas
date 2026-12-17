@@ -1,0 +1,101 @@
+.workflow-embed {
+  color-scheme: dark;
+  color: #e4eee7;
+  background: #141b18;
+  --panel: #1b2320;
+  --card: #232d28;
+  --border: #35433a;
+  --muted: #a7b7aa;
+  --lime: #c4e9aa;
+}
+
+.workflow-embed body {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 100dvh;
+  height: 100dvh;
+}
+
+.workflow-embed header {
+  height: auto;
+  justify-content: flex-end;
+  padding: 8px 12px;
+}
+
+.workflow-embed :is(.brand, .header-note, .intro, .sidebar-footer, .section-note, .step,
+  .upload-icon, .viewport-head .eyebrow, .view-caption, footer) { display: none; }
+
+.workflow-embed main { height: auto; min-height: 0; }
+.workflow-embed .inspector { width: 220px; padding: 4px 12px 12px; }
+.workflow-embed .inspector section { padding: 12px 0; }
+.workflow-embed .inspector section:first-of-type { border-top: 0; }
+.workflow-embed :is(header, .inspector) { background: var(--panel); }
+.workflow-embed .viewport { background: radial-gradient(ellipse at center, #344238, #101714); }
+
+.workflow-embed :is(button, .profile, .mode-badge, .parts-panel, .explode-control, .segmented) {
+  background: var(--card);
+  border-color: var(--border);
+  color: inherit;
+}
+
+.workflow-embed :is(button:hover:enabled, .segmented button.active, #parts button.active) {
+  background: #35453a;
+  border-color: #7b9b75;
+}
+
+.workflow-embed :is(.primary, .dark, .segmented button.active#cut, .mode-badge.cutting) {
+  background: var(--lime);
+  border-color: var(--lime);
+  color: #182419;
+}
+
+.workflow-embed :is(.primary, .dark):hover:enabled { background: #d6f2c2; color: #182419; }
+.workflow-embed :is(.model-row, .help, .tiny, .upload small, .size-row label, .inputs label,
+  .profile small, .parts-title, .parts-title span, .range-labels, .explode-control output,
+  .checks, .pill, kbd, #parts small, .viewport-head p, .busy small) { color: var(--muted); }
+
+.workflow-embed .mode-badge.cutting kbd, .workflow-embed .primary kbd,
+.workflow-embed #cut.active kbd { color: inherit; }
+
+.workflow-embed :is(.size-row select, .size-row input[type=number], .inputs input, #size-bounds) {
+  color: inherit;
+  background: #141a18;
+  border-color: var(--border);
+}
+
+.workflow-embed .model-row { align-items: start; }
+.workflow-embed .model-row > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.workflow-embed .model-row button { background: none; color: var(--lime); }
+.workflow-embed .viewport-head { top: 12px; left: 12px; right: 12px; flex-wrap: wrap; gap: 6px; }
+.workflow-embed .viewport-head p { margin: 5px 0; }
+.workflow-embed .mode-badge { top: 78px; left: 12px; }
+.workflow-embed .parts-panel { top: auto; right: 12px; bottom: 12px; width: 122px; }
+.workflow-embed .viewport-bottom { bottom: 12px; left: 12px; }
+.workflow-embed .explode-control { width: 146px; padding: 9px 10px; }
+.workflow-embed .busy { background: #141a18d9; }
+.workflow-embed #stroke { stroke: var(--lime); }
+
+@media (max-width: 660px) {
+  .workflow-embed body { height: auto; display: block; }
+  .workflow-embed main { flex-direction: column-reverse; }
+  .workflow-embed .viewport { height: max(52dvh, 295px); min-height: 0; flex: none; }
+  .workflow-embed .inspector {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+    width: 100%;
+    padding: 4px 12px 12px;
+    gap: 0 12px;
+    border-right: 0;
+  }
+  .workflow-embed .key-section { grid-column: 1 / -1; }
+}
+
+@media (max-width: 350px) {
+  .workflow-embed .parts-panel { width: 99px; }
+  .workflow-embed .explode-control { width: 116px; }
+}
+
+#head-cut { margin-top: 6px; }
+#head-cut[aria-pressed="true"] { background: var(--lime); color: #182419; border-color: var(--lime); }
+#head-cut[aria-pressed="true"]:hover:enabled { background: var(--lime); color: #182419; border-color: var(--lime); }
+#head-cut[aria-pressed="true"] kbd { color: inherit; }

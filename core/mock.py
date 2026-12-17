@@ -198,7 +198,13 @@ class MockTripoClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             from PIL import Image
-            Image.new("RGB", (8, 8), (255, 0, 0)).save(dest)
+            if "mask_candidate.png" in url:
+                image = Image.new("RGB", (64, 64), "white")
+                image.paste((255, 0, 0), (12, 8, 32, 56))
+                image.paste((0, 255, 0), (32, 8, 52, 56))
+                image.save(dest)
+            else:
+                Image.new("RGB", (8, 8), (255, 0, 0)).save(dest)
         else:
             scene = build_robot_scene(self._artifacts.get(url))
             scene.export(dest)  # 后缀 .glb 决定格式

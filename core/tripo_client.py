@@ -18,6 +18,8 @@ TERMINAL_STATUSES = {"success", "failed", "cancelled"}
 
 ProgressCb = Callable[[dict], None]
 CancelCheck = Callable[[], bool]
+PRESIGNED_FORMATS = {"glb", "gltf", "fbx", "obj", "stl", "3mf", "usdz", "jpeg", "jpg", "png", "webp", "bmp", "tiff"}
+UPLOAD_TIMEOUT = httpx.Timeout(25.0, connect=8.0)
 
 PROXY_SUGGESTION = (
     "已自动尝试 openapi.tripo3d.ai / openapi.tripo3d.com 双域名仍失败。"
@@ -65,9 +67,11 @@ class TripoClient:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout: float = 120.0,
+        allow_region_fallback: bool = True,
     ):
-        self.api_key = api_key or config.TRIPO_API_KEY
-        self.base_url = (base_url or config.TRIPO_BASE_URL).rstrip("/")
+        configured_url, configured_key = config.tripo_credentials()
+        self.api_key = api_key or configured_key
+        self.base_url = (base_url or configured_url).rstrip("/")
         if not self.api_key:
             raise TripoError(
                 "缺少 TRIPO_API_KEY",
@@ -80,7 +84,10 @@ class TripoClient:
             trust_env=True,
             proxy=config.resolve_proxy(),
         )
-        self._fallback_base = _swap_host(self.base_url)
+        self._fallback_base = _swap_host(self.base_url) if allow_region_fallback else None
+
+    def close(self) -> None:
+        self._http.close()
 
     # ---------- 低层 ----------
 
@@ -144,17 +151,50 @@ class TripoClient:
     # ---------- 文件 ----------
 
     def upload_file(self, path: str | Path) -> str:
-        """上传图片或模型（≤60MB 走 multipart），返回 file_token。"""
+        """在当前 API 站点注册并上传图片或模型，返回 file_token。"""
         path = Path(path)
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        # 读入内存以便域名回退时重发（multipart 文件流不可重复消费）
         content = path.read_bytes()
-        resp = self._request("POST", "/files", files={"file": (path.name, content, mime)})
+        file_format = path.suffix.lower().lstrip(".")
+        if file_format in PRESIGNED_FORMATS:
+            resp = self._request_once("POST", f"{self.base_url}/files/presign", "获取上传地址",
+                                      timeout=UPLOAD_TIMEOUT, headers=self._headers(), json={"format": file_format})
+            if resp.status_code not in {404, 405, 501}:
+                data = self._unwrap(resp)
+                token = data.get("file_token")
+                upload_url = data.get("presigned_url")
+                if not isinstance(upload_url, str) or not isinstance(token, str) or not token:
+                    raise TripoError("Tripo 未返回完整的上传地址和文件令牌")
+                url = httpx.URL(upload_url)
+                if url.scheme != "https" or not url.host or url.userinfo:
+                    raise TripoError("Tripo 返回的上传地址无效")
+                result = self._request_once("PUT", url, "上传到文件存储", timeout=UPLOAD_TIMEOUT,
+                                            content=content, headers={"Content-Type": "application/octet-stream"},
+                                            follow_redirects=False)
+                if not result.is_success:
+                    raise TripoError(f"Tripo 文件存储拒绝上传（HTTP {result.status_code}）")
+                return token
+
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        resp = self._request_once("POST", f"{self.base_url}/files", "上传文件", timeout=UPLOAD_TIMEOUT,
+                                  headers=self._headers(), files={"file": (path.name, content, mime)})
         data = self._unwrap(resp)
         token = data.get("file_token") or data.get("token")
         if not token:
             raise TripoError("上传成功但响应缺少 file_token", suggestion=str(data)[:200])
         return token
+
+    def _request_once(self, method: str, url: str | httpx.URL, phase: str, **kwargs) -> httpx.Response:
+        # File tokens are site-specific, and a task submission may have succeeded before a read timeout.
+        try:
+            return self._http.request(method, url, **kwargs)
+        except httpx.TransportError as exc:
+            reason = {
+                httpx.ConnectTimeout: "建立连接超时",
+                httpx.WriteTimeout: "发送文件超时",
+                httpx.ReadTimeout: "等待响应超时",
+            }.get(type(exc), type(exc).__name__)
+            host = httpx.URL(url).host
+            raise TripoConnectionError(f"Tripo {phase}失败（{host}，{reason}）") from exc
 
     # ---------- 任务创建 ----------
 
@@ -182,18 +222,18 @@ class TripoClient:
 
     def image_to_image(
         self,
-        image: str,
+        image: str | list[str],
         prompt: str,
         model: str = "banana_pro",
         size: str = "2048x2048",
         output_format: str = "png",
         **extra,
     ) -> str:
-        """图生图：参考图 + 提示词生成 Mask，正式流程固定使用 banana_pro。"""
+        """Use one or more reference images with an editing prompt."""
         data = self._post_json(
             "/generation/image-to-image",
             {
-                "input": image,
+                **({"input": image} if isinstance(image, str) else {"inputs": image}),
                 "prompt": prompt,
                 "model": model,
                 "size": size,
@@ -330,7 +370,10 @@ class TripoClient:
         }
         if texture_prompt:
             body["texture_prompt"] = texture_prompt
-        return self._post_json("/models/texture", body)["task_id"]
+        body = {key: value for key, value in body.items() if value is not None}
+        response = self._request_once("POST", f"{self.base_url}/models/texture", "提交贴图任务",
+                                      headers=self._headers(), json=body)
+        return self._unwrap(response)["task_id"]
 
     def convert(self, source: str, format: str, **extra) -> str:
         data = self._post_json("/models/convert", {"input": source, "format": format, **extra})
@@ -353,6 +396,17 @@ class TripoClient:
         """
         from .errors import PipelineCancelled
 
+        def pause(seconds: float) -> None:
+            if not cancel_check:
+                time.sleep(seconds)
+                return
+            while seconds > 0:
+                if cancel_check():
+                    raise PipelineCancelled("已停止")
+                step = min(seconds, 0.25)
+                time.sleep(step)
+                seconds -= step
+
         deadline = time.monotonic() + config.POLL_TIMEOUT_S
         interval = config.POLL_INITIAL_S
         while True:
@@ -363,7 +417,7 @@ class TripoClient:
             except TripoConnectionError:
                 if time.monotonic() > deadline:
                     raise
-                time.sleep(interval)
+                pause(interval)
                 interval = min(interval * 1.5, config.POLL_MAX_S)
                 continue
             if on_progress:
@@ -381,7 +435,7 @@ class TripoClient:
                     f"任务 {task_id} 轮询超时（{config.POLL_TIMEOUT_S:.0f}s）",
                     suggestion="调大 .env 中的 POLL_TIMEOUT_S 或稍后重试",
                 )
-            time.sleep(interval)
+            pause(interval)
             interval = min(interval * 1.5, config.POLL_MAX_S)
 
     def download(self, url: str, dest: str | Path) -> Path:

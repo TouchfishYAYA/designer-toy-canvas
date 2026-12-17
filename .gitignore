@@ -14,5 +14,9 @@ frontend/dist/
 
 # 分发包
 build/
+# Vendored browser modules are required by the standalone dovetail editor.
+!frontend/public/dovetail/vendor/three/build/
+!frontend/public/dovetail/vendor/three/build/three.module.js
+!frontend/public/dovetail/vendor/three/build/three.core.js
 
 /tmp

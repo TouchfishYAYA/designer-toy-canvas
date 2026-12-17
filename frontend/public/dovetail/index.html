@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dovetail Studio · 模型拆分实验室</title>
+  <script>if (new URLSearchParams(location.search).get('embed') === 'workflow') document.documentElement.classList.add('workflow-embed');</script>
+  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./workflow-embed.css" />
+  <script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+</head>
+<body>
+  <header>
+    <div class="brand"><div class="brand-icon">⋈</div><div>DOVETAIL <span>STUDIO</span><small>模型拆分实验室</small></div></div>
+    <div class="header-note"><span class="dot"></span> 本地几何工作台 <span class="version">DEMO / 01</span></div>
+    <div class="header-actions"><button id="undo" disabled title="撤销 Ctrl / ⌘ Z">↶ <span>撤销</span></button><button id="export" class="dark" disabled>↓ 导出选中 STL</button></div>
+  </header>
+  <main>
+    <aside class="inspector">
+      <div class="intro"><span class="eyebrow">FROM ONE TO MANY</span><h1>切开，再连接。</h1><p>从完整模型，到可装配的零件。</p></div>
+      <section>
+        <h2><span class="step">01</span> 模型 <span class="section-note">MODEL</span></h2>
+        <button id="import" class="upload"><span class="upload-icon">↥</span><strong>打开本地模型</strong><small>STL / OBJ / GLB · 文件留在本机</small></button>
+        <input id="file" type="file" accept=".stl,.obj,.glb" hidden />
+        <div class="model-row"><span id="model-name">默认圆柱 · Ø 25 × 80</span><button id="reset" class="text-button">重置圆柱</button></div>
+      </section>
+      <section class="dimension-section">
+        <h2>模型尺寸 <span class="section-note">包围盒</span></h2>
+        <fieldset id="size-controls" disabled>
+          <div class="size-row">
+            <label>显示单位<select id="size-unit"><option value="mm">毫米 (mm)</option><option value="cm" selected>厘米 (cm)</option><option value="m">米 (m)</option></select></label>
+            <label>目标轴<select id="size-axis"><option value="y">Y 高度</option><option value="x">X 宽度</option><option value="z">Z 深度</option></select></label>
+          </div>
+          <output id="size-bounds" aria-live="polite">—</output>
+          <form id="size-form" class="size-row">
+            <label>目标尺寸 <span id="size-unit-label">cm</span><input id="size-target" type="number" step="any" required /></label>
+            <button type="submit">等比缩放</button>
+          </form>
+          <div class="size-row">
+            <label class="ruler-check"><input type="checkbox" id="show-ruler" /> 三轴标尺</label>
+            <button type="button" id="export-dimensions">导出尺寸图</button>
+          </div>
+        </fieldset>
+        <p class="tiny">尺寸按装配状态计算。STL 坐标以毫米输出，切片时按 mm 导入。</p>
+      </section>
+      <section>
+        <h2><span class="step">02</span> 切割 <span class="section-note">SLICE</span></h2>
+        <div class="segmented"><button id="orbit" class="active">↖ 浏览 <kbd>V</kbd></button><button id="cut">╱ 局部切割 <kbd>C</kbd></button></div>
+        <button id="head-cut" class="wide" type="button" aria-pressed="false" disabled>只分离头部 <kbd>H</kbd></button>
+        <p class="help" id="mode-help">拖动旋转，滚轮缩放。点击模型选择部件。</p>
+      </section>
+      <section class="key-section">
+        <h2><span class="step">03</span> 添加连接榫 <span class="section-note">KEY</span></h2>
+        <div class="profile"><svg viewBox="0 0 56 40" aria-hidden="true"><path d="M8 32L17 8H39L48 32Z"/><path d="M4 35H52"/></svg><div><strong>燕尾榫</strong><small>实体凸榫 + 配套插槽</small></div><span class="pill">0.6 锥度</span></div>
+        <fieldset id="key-controls" disabled>
+          <div class="inputs three"><label>宽度<input id="width" type="number" min="0.01" step="0.5" value="14" /></label><label>深度<input id="depth" type="number" min="0.01" step="0.5" value="12" /></label><label>高度<input id="height" type="number" min="0.01" step="0.5" value="12" /></label></div>
+          <div class="inputs three"><label>偏移 X<input id="offset-x" type="number" step="0.5" value="0" /></label><label>偏移 Y<input id="offset-y" type="number" step="0.5" value="0" /></label><label>装配间隙<input id="clearance" type="number" min="0" step="0.05" value="0.25" /></label></div>
+          <div class="checks"><label><input id="preview" type="checkbox" checked /> 预览</label><label><input id="flip" type="checkbox" /> 交换榫槽侧</label><span>单位：mm*</span></div>
+          <button id="add-key" class="primary wide">＋ 添加燕尾榫 <kbd>K</kbd></button>
+        </fieldset>
+        <p id="key-help" class="tiny">切割后启用，在最近一次切面的两侧生成榫槽。</p>
+      </section>
+      <div class="sidebar-footer"><span class="dot"></span> THREE.JS + MANIFOLD <small>* 导入时 1 模型单位按 1 mm 处理。可用目标尺寸校准。</small></div>
+    </aside>
+    <div id="viewport" class="viewport">
+      <div class="viewport-head"><div><span class="eyebrow">PERSPECTIVE / 实体视图</span><p id="scene-title">Cylinder study</p></div><div class="view-buttons"><button id="iso" title="立体视图">立体</button><button id="front" title="正视图">正视</button><button id="top" title="顶视图">顶视</button><button id="fit" title="适配视图 F">适配 <kbd>F</kbd></button></div></div>
+      <div id="mode-badge" class="mode-badge"><span class="dot"></span> 浏览模式</div>
+      <canvas id="scene" aria-label="三维模型视图"></canvas>
+      <svg id="stroke-overlay"><line id="stroke" x1="0" y1="0" x2="0" y2="0" /><circle id="stroke-start" r="4" /></svg>
+      <div id="drop-hint">松开以打开本地模型</div>
+      <div id="busy" class="busy"><div class="spinner"></div><strong id="busy-text">正在初始化几何内核…</strong><small>所有几何运算均在本机完成</small></div>
+      <div class="parts-panel"><div class="parts-title">零件 <span id="part-count">01</span></div><div id="parts"></div></div>
+      <div class="viewport-bottom"><div class="explode-control"><div><strong>拆分预览</strong><output id="explode-value">0%</output></div><input id="explode" type="range" min="0" max="100" value="0" aria-label="拆分预览" /><div class="range-labels"><span>装配</span><span>展开</span></div></div><div class="view-caption">实体切割 / 自动封口 / 可导出 STL<br /><span>拖动旋转 · 滚轮缩放 · 右键平移</span></div></div>
+      <div id="seam-actions" hidden><span id="seam-status" role="status"></span><button id="seam-add-key" class="primary" type="button">添加燕尾榫</button></div>
+      <div id="toast" role="status" aria-live="polite"></div>
+    </div>
+  </main>
+  <footer><span><span class="dot" id="status-dot"></span><span id="status">正在初始化…</span></span><span id="stats">—</span><span>本地处理 · 无需 Blender</span></footer>
+  <script type="module" src="./app.js?v=seam-keys"></script>
+</body>
+</html>

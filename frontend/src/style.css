@@ -834,8 +834,8 @@ input:focus, select:focus { border-color: var(--accent); }
 /* ---------- 设置 ---------- */
 
 #settings-overlay {
-  position: absolute;
-  z-index: 70;
+  position: fixed;
+  z-index: 120;
   inset: 0;
   display: flex;
   align-items: center;
@@ -955,7 +955,10 @@ input:focus, select:focus { border-color: var(--accent); }
 #explode { width: min(190px, 22vw); }
 .quick-refine-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .quick-refine-actions button { flex: 1 1 120px; min-height: 42px; }
-#refine-pop, #view-pop { bottom: 96px; }
+#refine-pop, #view-pop, #canvas-agent-pop { bottom: 96px; }
+#canvas-agent-form .row { gap: 8px; }
+#canvas-agent-input { flex: 1; min-width: 0; }
+#canvas-agent-status:empty { display: none; }
 
 #progress-overlay { background: rgba(13, 13, 7, .4); }
 .forge-orb {

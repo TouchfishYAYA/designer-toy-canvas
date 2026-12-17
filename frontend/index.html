@@ -6,6 +6,8 @@
     <title>分离模型工作台</title>
   </head>
   <body>
+    <section id="workflow-canvas" aria-label="节点工作流"></section>
+    <button id="workflow-return" class="primary" type="button" hidden>返回节点画布</button>
     <div id="app">
       <!-- 全屏 3D 视口 -->
       <div id="viewport"></div>
@@ -113,6 +115,7 @@
         <button id="complete-btn" class="primary big" hidden>补全模型</button>
         <button id="finish-btn" class="primary big" hidden>导出你的模型</button>
         <div id="view-tools" hidden>
+          <button id="assemble-view" class="ghost" type="button">装配视图</button>
           <label class="slider-wrap">分离
             <input id="explode" type="range" min="0" max="100" value="0" />
             <span id="explode-val">0%</span>
@@ -120,7 +123,18 @@
         </div>
         <button id="refine-btn" class="ghost">调整拆分</button>
         <button id="view-btn" class="ghost">查看</button>
+        <button id="canvas-agent-btn" class="ghost" aria-controls="canvas-agent-pop" aria-expanded="false">模型指令</button>
       </div>
+      <section id="canvas-agent-pop" class="pop" aria-labelledby="canvas-agent-title" hidden>
+        <h3 id="canvas-agent-title">模型指令</h3>
+        <form id="canvas-agent-form">
+          <div class="row">
+            <input id="canvas-agent-input" aria-label="画布指令" maxlength="1000" placeholder="如：展开到 60%" required />
+            <button id="canvas-agent-send" class="primary small" type="submit">执行</button>
+          </div>
+          <p id="canvas-agent-status" class="hint" role="status"></p>
+        </form>
+      </section>
       <div id="refine-pop" class="pop" hidden>
         <h3>调整拆分</h3>
         <p class="hint">说说你希望哪些部件分开。</p>
@@ -406,10 +420,16 @@
           <h2>连接设置</h2>
           <p class="hint">
             密钥保存在本机 .env。在
-            <a href="https://platform.tripo3d.ai/api-keys" target="_blank" rel="noreferrer">Tripo 控制台</a>
+            <a id="tripo-console-link" href="https://developers.tripo3d.ai/en/keys" target="_blank" rel="noreferrer">Tripo 控制台</a>
             创建 API Key。
           </p>
-          <label class="row"><span>API Key</span></label>
+          <label for="tripo-region">Tripo 站点</label>
+          <select id="tripo-region">
+            <option value="cn">国内站 · tripo3d.com</option>
+            <option value="intl">国际站 · tripo3d.ai</option>
+            <option value="custom" hidden>自定义站点</option>
+          </select>
+          <label class="row" for="api-key-input"><span>API Key</span></label>
           <input id="api-key-input" type="password" placeholder="tsk_..." autocomplete="off" />
           <label class="row"><span>本机代理（可选）</span></label>
           <input id="proxy-input" type="text" placeholder="http://127.0.0.1:7890" autocomplete="off" />

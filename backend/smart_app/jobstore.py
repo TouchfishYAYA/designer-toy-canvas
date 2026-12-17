@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import queue
+import shutil
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -56,6 +57,27 @@ class Project:
                 subscriber.put(snap)
             return snap
 
+    def cancel_requested(self) -> bool:
+        with self._lock:
+            return bool(self.data.get("cancel_requested"))
+
+    def request_cancel(self) -> str:
+        with self._lock:
+            if self.data["status"] != "running":
+                return self.data["status"]
+            # Keep the project reserved until the worker exits its current I/O call.
+            self.update(cancel_requested=True, message="正在停止本地任务")
+            return "stopping"
+
+    def finish_task(self, save_result) -> bool:
+        """Serialize cancellation with the worker's last write, including late failures."""
+        with self._lock:
+            if self.cancel_requested():
+                self.update(status="cancelled", cancel_requested=False, message="已停止", error=None)
+                return False
+            self.mutate(save_result)
+            return True
+
     def reconcile_interrupted(self) -> None:
         """从磁盘恢复的项目若仍标记 running，其执行线程已随上一个进程退出而消失。
 
@@ -63,10 +85,14 @@ class Project:
         """
         if self.data.get("status") != "running":
             return
+        if self.cancel_requested():
+            self.update(status="cancelled", cancel_requested=False, message="已停止", error=None)
+            return
         self.update(
             status="failed",
             message="任务已中断",
             error="服务重启中断了本次任务，请重新发起该操作（已完成的轮次与补全结果仍保留）",
+            super_reference=None,
         )
 
     def subscribe(self) -> queue.Queue:
@@ -132,6 +158,53 @@ class ProjectStore:
         if existing is project:
             existing.reconcile_interrupted()
         return existing
+
+    def fork(self, source: Project) -> Project:
+        """Copy a settled project so downstream workflow branches can edit independently."""
+        project_id = uuid.uuid4().hex
+        workdir = SMART_JOBS_DIR / project_id
+
+        roots = [str(source.workdir)]
+
+        def relocate(value):
+            if isinstance(value, dict):
+                return {key: relocate(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [relocate(item) for item in value]
+            if isinstance(value, str):
+                for root in roots:
+                    if value == root:
+                        return str(workdir)
+                    if value.startswith((root + "/", root + "\\")):
+                        return str(workdir.joinpath(*value[len(root) + 1:].replace("\\", "/").split("/")))
+            return value
+
+        with source._lock:
+            data = source.snapshot()
+            if data["status"] == "running" or not (data.get("active_round") or data.get("generation")):
+                raise ValueError("请等待上游模型完成")
+            saved_root = (data.get("generation") or {}).get("workdir")
+            if isinstance(saved_root, str) and saved_root.replace("\\", "/").rstrip("/").endswith("/" + source.id):
+                roots.append(saved_root.rstrip("/\\"))
+            try:
+                shutil.copytree(source.workdir, workdir, ignore=shutil.ignore_patterns("exports", "project.json.tmp"))
+                for name in ("manifest.json", "parts.json"):
+                    path = workdir / name
+                    if path.exists():
+                        content = relocate(json.loads(path.read_text(encoding="utf-8")))
+                        path.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+                data = relocate(data)
+                data.update(id=project_id, status="success", error=None)
+                data.pop("workflow_output", None)
+                data["texture_settings"] = {**data.get("texture_settings", {}), "enabled": False}
+                project = Project(project_id, workdir, data)
+                project.save()
+            except (OSError, ValueError):
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise
+        with self._lock:
+            self._projects[project_id] = project
+        return project
 
 
 PROJECTS = ProjectStore()

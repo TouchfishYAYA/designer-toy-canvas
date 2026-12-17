@@ -75,6 +75,7 @@ export class Viewer {
   private downPos = new THREE.Vector2();
   private marquee: { pointerId: number; start: THREE.Vector2; end: THREE.Vector2; moved: boolean; controlsEnabled: boolean; additive: boolean; baseSelection: Set<string> } | null = null;
   private selectionBox = document.createElement("div");
+  private pointerMode: "select" | "orbit" = "select";
 
   get isIsolated(): boolean {
     return this.isolated;
@@ -119,11 +120,12 @@ export class Viewer {
 
     this.selectionBox.className = "selection-marquee";
     this.selectionBox.hidden = true;
-    document.body.appendChild(this.selectionBox);
+    const preview = container.closest("dialog");
+    (preview ? container : document.body).appendChild(this.selectionBox);
     const canvas = this.renderer.domElement;
     // Reserve left drag for selection before OrbitControls handles it.
     canvas.addEventListener("pointerdown", (e) => {
-      if (!e.isPrimary || e.button !== 0 || e.pointerType === "touch") return;
+      if (!e.isPrimary || e.button !== 0 || e.pointerType === "touch" || this.pointerMode === "orbit") return;
       e.preventDefault();
       e.stopImmediatePropagation();
       this.marquee = {
@@ -145,7 +147,8 @@ export class Viewer {
       drag.moved ||= drag.start.distanceTo(drag.end) >= 5;
       this.selectionBox.hidden = !drag.moved;
       Object.assign(this.selectionBox.style, {
-        left: `${Math.min(drag.start.x, drag.end.x)}px`, top: `${Math.min(drag.start.y, drag.end.y)}px`,
+        left: `${Math.min(drag.start.x, drag.end.x) - (preview ? rect.left : 0)}px`,
+        top: `${Math.min(drag.start.y, drag.end.y) - (preview ? rect.top : 0)}px`,
         width: `${Math.abs(drag.start.x - drag.end.x)}px`, height: `${Math.abs(drag.start.y - drag.end.y)}px`,
       });
       if (drag.moved) this.selectRectangle(drag.start, drag.end, drag.baseSelection);
@@ -184,7 +187,7 @@ export class Viewer {
   }
 
   /** preserveView=true 时保留相机位置与当前分离程度（用于随机换色后重载）。 */
-  async load(url: string, preserveView = false, autoExplode = true): Promise<ViewerPart[]> {
+  async load(url: string, preserveView = false): Promise<ViewerPart[]> {
     this.endMarquee();
     const version = ++this.loadVersion;
     const keptExplode = this.explodeT;
@@ -195,6 +198,7 @@ export class Viewer {
     this.parts = [];
     this.isolated = false;
     this.explodeT = 0;
+    this.anim = null;
 
     const gltf = await new GLTFLoader().loadAsync(url);
     if (version !== this.loadVersion) return this.parts;
@@ -265,9 +269,7 @@ export class Viewer {
       const dist = this.radius * 2.4;
       this.camera.position.copy(center).add(new THREE.Vector3(dist * 0.8, dist * 0.55, dist * 0.9));
       this.controls.saveState();
-      if (autoExplode && this.parts.length > 1) {
-        this.animateExplodeTo(0.45, 1200); // 分割/补全结果首次演示分离
-      }
+      this.onExplodeChanged(0);
     }
     return this.parts;
   }
@@ -299,6 +301,32 @@ export class Viewer {
 
   get gridVisible(): boolean {
     return this.groundGrid.visible;
+  }
+
+  setPointerMode(mode: "select" | "orbit"): void {
+    this.endMarquee();
+    this.pointerMode = mode;
+    this.controls.mouseButtons.LEFT = mode === "orbit" ? THREE.MOUSE.ROTATE : null;
+  }
+
+  alignCamera(view: "fit" | "perspective" | "front" | "top"): void {
+    if (!this.group || !this.parts.length) return;
+    const bounds = new THREE.Box3();
+    for (const part of this.parts) if (part.mesh.visible) bounds.expandByObject(part.mesh);
+    if (bounds.isEmpty()) return;
+    const center = bounds.getCenter(new THREE.Vector3());
+    const radius = Math.max(bounds.getSize(new THREE.Vector3()).length() / 2, 1e-3);
+    const vectors = {
+      fit: this.camera.position.clone().sub(this.controls.target),
+      perspective: new THREE.Vector3(0.8, 0.55, 0.9),
+      front: new THREE.Vector3(0, 0, 1),
+      top: new THREE.Vector3(0, 1, 0.0001),
+    };
+    const vertical = THREE.MathUtils.degToRad(this.camera.fov / 2);
+    const halfAngle = Math.min(vertical, Math.atan(Math.tan(vertical) * this.camera.aspect));
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(vectors[view].normalize(), radius / Math.sin(halfAngle) * 1.1);
+    this.controls.update();
   }
 
   /** 地面辅助网格仅在已有模型的预览工具栏中由用户主动开启。 */
@@ -386,7 +414,11 @@ export class Viewer {
   }
 
   toggleIsolation(): void {
-    this.isolated = !this.isolated && this.selected.size > 0;
+    this.setIsolation(!this.isolated);
+  }
+
+  setIsolation(isolated: boolean): void {
+    this.isolated = isolated && this.selected.size > 0;
     for (const part of this.parts) {
       part.mesh.visible = !this.isolated || this.selected.has(part.name);
     }

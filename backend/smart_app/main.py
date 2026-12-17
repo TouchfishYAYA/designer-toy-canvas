@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import queue
 import random
+import re
 import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
@@ -24,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core import config, exporters, mesh_ops
-from core.errors import ExportError, TripoError
+from core.errors import ExportError, PipelineCancelled, TripoError
 from core.mask_colors import recolor_mask
 from core.super_completion import extract_part_mask, generate_part_model, apply_part_model
 from core.pipeline_smart import (
@@ -40,6 +42,7 @@ from core.pipeline_smart import (
     SegmentRoundResult,
     make_client,
     run_complete_all,
+    run_generate_base,
     run_mask_generate,
     run_mask_segment_round,
     run_recomplete_part,
@@ -49,7 +52,8 @@ from core.pipeline_smart import (
     run_texture,
 )
 
-from .jobstore import PROJECTS, Project
+from . import canvas_agent, workflow_agent
+from .jobstore import PROJECTS, SMART_JOBS_DIR, Project
 
 app = FastAPI(title="smart-segment")
 
@@ -89,7 +93,8 @@ class MergePartsRequest(BaseModel):
 
 
 class SuperCompleteRequest(MergePartsRequest):
-    view_source: Literal["ai", "model", "direct"] = "ai"
+    view_source: Literal["ai", "model", "direct", "original"] = "ai"
+    prompt: str = Field(default="", max_length=1000)
 
 
 class SuperPlacementRequest(BaseModel):
@@ -193,20 +198,30 @@ def _segment_result(project: Project, round_name: str) -> SegmentRoundResult:
 
 
 def _progress(project: Project):
-    return lambda stage, pct, message: project.update(
-        status="running", stage=stage, progress=pct, message=message, error=None
-    )
+    def report(stage, pct, message):
+        with project._lock:
+            if project.cancel_requested():
+                raise PipelineCancelled("已停止")
+            project.update(status="running", stage=stage, progress=pct, message=message, error=None)
+    return report
+
+
+def _reserve_task(project: Project, stage: str, message: str) -> None:
+    def reserve(data):
+        if data["status"] == "running":
+            raise HTTPException(409, "有任务正在运行，请稍候")
+        data.update(status="running", stage=stage, progress=0, message=message, error=None)
+
+    project.mutate(reserve)
 
 
 def _fail(project: Project, exc: Exception) -> None:
-    project.update(
-        status="failed",
-        error=f"{type(exc).__name__}: {exc}",
-        message="失败",
-    )
+    project.finish_task(lambda data: data.update(
+        status="failed", error=f"{type(exc).__name__}: {exc}", message="失败",
+    ))
 
 
-def _save_round(project: Project, result: SegmentRoundResult, message: str) -> None:
+def _save_round(project: Project, result: SegmentRoundResult, message: str) -> bool:
     """把新分割轮次写入项目快照（rounds 追加 + 激活 + 状态复位）。"""
     item = asdict(result)
     item["name"] = item.pop("round_name")
@@ -229,7 +244,7 @@ def _save_round(project: Project, result: SegmentRoundResult, message: str) -> N
             credits=float(manifest.get("credits", 0.0)),
         )
 
-    project.mutate(save)
+    return project.finish_task(save)
 
 
 def _run_preferred_texture(project: Project) -> None:
@@ -246,19 +261,34 @@ def _run_preferred_texture(project: Project) -> None:
 def _run_segment(project: Project, image_path: Path | None, options: PipelineOptions) -> None:
     try:
         result = run_smart_segment_round(
-            project.workdir, options, _progress(project), image_path=image_path
+            project.workdir, options, _progress(project), cancel_check=project.cancel_requested, image_path=image_path
         )
-        _save_round(project, result, "智能分割完成")
-        _run_preferred_texture(project)
+        if _save_round(project, result, "智能分割完成"):
+            _run_preferred_texture(project)
     except Exception as exc:
         _fail(project, exc)
 
 
-def _run_mask_segment(project: Project) -> None:
+def _run_base(project: Project, image_path: Path, options: PipelineOptions) -> None:
     try:
-        result = run_mask_segment_round(project.workdir, _progress(project))
-        _save_round(project, result, "按 Mask 分割完成")
-        _run_preferred_texture(project)
+        generation = run_generate_base(
+            project.workdir, image_path, options, _progress(project),
+            cancel_check=project.cancel_requested, standalone=True,
+        )
+        project.finish_task(lambda data: data.update(
+            generation=generation, status="success", stage="generated", progress=100,
+            credits=generation["credits"], message="基模已生成", error=None,
+        ))
+    except Exception as exc:
+        _fail(project, exc)
+
+
+def _run_mask_segment(project: Project, mask_path: Path | None = None) -> None:
+    try:
+        result = run_mask_segment_round(project.workdir, _progress(project), cancel_check=project.cancel_requested, mask_path=mask_path,
+                                        mask_label_colors=project.snapshot().get("input_mask_labels") if mask_path else None)
+        if _save_round(project, result, "按 Mask 分割完成"):
+            _run_preferred_texture(project)
     except Exception as exc:
         _fail(project, exc)
 
@@ -276,16 +306,18 @@ def _run_reference_mask_segment(
             image_path,
             mask_path,
             options,
-            _progress(project),
+            _progress(project), cancel_check=project.cancel_requested,
+            mask_label_colors=project.snapshot().get("input_mask_labels"),
         )
-        _save_round(project, result, "按上传的分割图完成网格分割")
-        _run_preferred_texture(project)
+        if _save_round(project, result, "按上传的分割图完成网格分割"):
+            _run_preferred_texture(project)
     except Exception as exc:
         _fail(project, exc)
 
 
 def _run_mask_chat(
-    project: Project, message: str, prior_stage: str | None, retry: bool = False
+    project: Project, message: str, prior_stage: str | None, retry: bool = False,
+    reference_image: Path | None = None,
 ) -> None:
     """生成 Mask 候选；结束后恢复原 stage，避免主视图状态回退。
 
@@ -296,9 +328,10 @@ def _run_mask_chat(
         round_data = _active_round(snap) if snap.get("active_round") else {}
         mask_context = _edited_mask_context(round_data)
         result = run_mask_generate(
-            project.workdir, message, _progress(project), retry=retry,
+            project.workdir, message, _progress(project), cancel_check=project.cancel_requested, retry=retry,
             edited_mask_context=mask_context,
             edited_mask=_round_mask(round_data) if mask_context else None,
+            reference_image=reference_image,
         )
 
         def save(data):
@@ -312,7 +345,7 @@ def _run_mask_chat(
                 credits=float(data.get("credits", 0)) + result["credits"],
             )
 
-        project.mutate(save)
+        project.finish_task(save)
     except Exception as exc:
         detail = f"{type(exc).__name__}: {exc}"
 
@@ -337,7 +370,7 @@ def _run_mask_chat(
                 error=detail,
             )
 
-        project.mutate(save_fail)
+        project.finish_task(save_fail)
 
 
 def _run_completion(project: Project, round_name: str, part_names: list[str] | None) -> None:
@@ -346,9 +379,9 @@ def _run_completion(project: Project, round_name: str, part_names: list[str] | N
         # 工作台的「补全模型」及单部件重补统一走 quick_cap。
         options = PipelineOptions(completion_mode="quick_cap")
         if part_names is None:
-            result = run_complete_all(segmented, options, _progress(project))
+            result = run_complete_all(segmented, options, _progress(project), cancel_check=project.cancel_requested)
         else:
-            result = run_recomplete_part(segmented, part_names, options, _progress(project))
+            result = run_recomplete_part(segmented, part_names, options, _progress(project), cancel_check=project.cancel_requested)
         manifest = json.loads((project.workdir / "manifest.json").read_text(encoding="utf-8"))
         manifest_round = next(
             item for item in manifest["segment_rounds"] if item["name"] == round_name
@@ -369,7 +402,8 @@ def _run_completion(project: Project, round_name: str, part_names: list[str] | N
                 credits=result.credits,
             )
 
-        project.mutate(save)
+        if not project.finish_task(save):
+            return
         # 补全改变了网格与切口，旧 UV/贴图不能复用，必须对新 revision 重新贴图。
         _run_preferred_texture(project)
     except Exception as exc:
@@ -380,7 +414,7 @@ def _run_texture(project: Project, pbr: bool, texture_quality: str) -> None:
     try:
         result = run_texture(
             project.workdir,
-            _progress(project),
+            _progress(project), cancel_check=project.cancel_requested,
             pbr=pbr,
             texture_quality=texture_quality,
         )
@@ -402,12 +436,30 @@ def _run_texture(project: Project, pbr: bool, texture_quality: str) -> None:
                 credits=float(data.get("credits", 0.0)) + result["credits"],
             )
 
-        project.mutate(save)
+        project.finish_task(save)
     except Exception as exc:
         _fail(project, exc)
 
 
 # ---------------- 项目与分割 ----------------
+
+@app.post("/api/image-mask", status_code=202)
+async def create_image_mask(image: UploadFile, message: str = Form(...)):
+    _check_key()
+    if not message.strip() or len(message) > 1000:
+        raise HTTPException(422, "请输入 1–1000 字的部件划分描述")
+    if not config.TRIPO_MOCK and not config.OPENAI_API_KEY:
+        raise HTTPException(409, "图像 Mask 生成需要配置 OpenAI API Key")
+    suffix = _check_image(image)
+    project = PROJECTS.create("图像 Mask")
+    project.update(workflow_output="image")
+    path = project.workdir / f"input{suffix}"
+    path.write_bytes(await image.read())
+    threading.Thread(
+        target=_run_mask_chat, args=(project, message.strip(), "image_mask"),
+        kwargs={"reference_image": path}, daemon=True,
+    ).start()
+    return {"project_id": project.id}
 
 
 @app.post("/api/projects", status_code=202)
@@ -422,6 +474,11 @@ async def create_project(
     generate_texture: bool = Form(False),
     texture_pbr: bool = Form(True),
     texture_quality: str = Form("detailed"),
+    generate_only: bool = Form(False),
+    mask_labels: str | None = Form(None),
+    model_seed: int | None = Form(None, ge=0, le=2147483647),
+    auto_size: bool = Form(False),
+    geometry_quality: Literal["standard", "detailed"] = Form("standard"),
 ):
     """创建项目：参考图建模后，走智能分割或上传 Mask 引导的 v2 网格分割。"""
     _check_key()
@@ -431,6 +488,17 @@ async def create_project(
     _check_texture_quality(texture_quality)
     suffix = _check_image(image)
     mask_suffix = _check_image(mask_image) if mask_image is not None else None
+    labels = {}
+    if mask_labels is not None:
+        try:
+            labels = json.loads(mask_labels)
+            if not isinstance(labels, dict) or len(labels) > 32 or any(
+                not (1 <= len(label) <= 120 and isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color))
+                for label, color in labels.items()
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(422, "Mask 标签或颜色格式无效") from exc
     project = PROJECTS.create(name)
     image_path = project.workdir / f"input{suffix}"
     image_path.write_bytes(await image.read())
@@ -439,7 +507,10 @@ async def create_project(
         mask_path = project.workdir / f"input_mask{mask_suffix}"
         mask_path.write_bytes(await mask_image.read())
     project.update(
+        workflow_output="base" if generate_only else "model",
         input_mode="reference_mask" if mask_path else "smart",
+        input_mask_path=str(mask_path) if mask_path else None,
+        input_mask_labels=labels if mask_path else {},
         texture_settings={
             "enabled": generate_texture,
             "pbr": texture_pbr,
@@ -451,7 +522,13 @@ async def create_project(
         hint=(hint or "").strip() or None,
         model_quality=quality,
         face_limit=face_limit,
+        model_seed=model_seed,
+        auto_size=auto_size,
+        geometry_quality=geometry_quality,
     )
+    if generate_only:
+        threading.Thread(target=_run_base, args=(project, image_path, options), daemon=True).start()
+        return {"project_id": project.id}
     target = _run_reference_mask_segment if mask_path else _run_segment
     args = (
         (project, image_path, mask_path, options)
@@ -473,8 +550,24 @@ def resegment_project(project_id: str, req: SegmentRequest):
     options = PipelineOptions(
         granularity=req.granularity, hint=(req.hint or "").strip() or None
     )
+    _reserve_task(project, "segment", "准备重新分割")
     threading.Thread(target=_run_segment, args=(project, None, options), daemon=True).start()
     return {"project_id": project.id, "status": "running"}
+
+
+@app.post("/api/projects/{project_id}/segment-uploaded-mask", status_code=202)
+def segment_uploaded_mask(project_id: str):
+    _check_key()
+    project = _project(project_id)
+    snap = project.snapshot()
+    if not snap.get("generation"):
+        raise HTTPException(409, "基模尚未生成")
+    path = snap.get("input_mask_path")
+    if not path or not Path(path).is_file():
+        raise HTTPException(409, "请先生成图像 Mask，或在参考图节点上传分割图")
+    _reserve_task(project, "segment", "准备按图像 Mask 分割")
+    threading.Thread(target=_run_mask_segment, args=(project, Path(path)), daemon=True).start()
+    return {"status": "running"}
 
 
 @app.post("/api/projects/{project_id}/mask-chat", status_code=202)
@@ -562,9 +655,106 @@ def segment_with_mask(project_id: str):
     return {"status": "running"}
 
 
+@app.get("/api/projects")
+def recent_projects():
+    """List local task metadata only, including jobs created before canvas tracking."""
+    items = []
+    for path in SMART_JOBS_DIR.glob("*/project.json"):
+        project_id = path.parent.name
+        if not re.fullmatch(r"[0-9a-f]{32}", project_id):
+            continue
+        try:
+            modified = path.stat().st_mtime
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("status") == "running":
+                data = _project(project_id).snapshot()
+        except (OSError, ValueError, HTTPException):
+            continue
+        stage = data.get("stage")
+        if data.get("active_round"):
+            output = "model"
+        elif data.get("generation"):
+            output = "base"
+        elif stage == "image_mask" or data.get("workflow_output") == "image":
+            output = "image"
+        else:
+            output = data.get("workflow_output") or ("base" if stage == "generate" else "model")
+        message = data.get("message")
+        if "[2018]" in (data.get("error") or ""):
+            message = "Tripo 处理超时（2018）"
+        has_input = output in {"base", "image"} and any(
+            (path.parent / f"input{suffix}").is_file() for suffix in ALLOWED_IMAGE_SUFFIXES
+        )
+        items.append(dict(id=project_id, updated=modified, output=output, stage=stage,
+                          status=data.get("status"), message=message, has_input=has_input,
+                          progress=data.get("progress", 0), stopping=bool(data.get("cancel_requested"))))
+    return sorted(items, key=lambda item: item["updated"], reverse=True)
+
+
+@app.post("/api/projects/{project_id}/cancel")
+def cancel_project(project_id: str):
+    return {"status": _project(project_id).request_cancel()}
+
+
+@app.get("/api/projects/{project_id}/input-image")
+def project_input_image(project_id: str, mask: bool = False):
+    project = _project(project_id)
+    name = "input_mask" if mask else "input"
+    for suffix in ALLOWED_IMAGE_SUFFIXES:
+        path = project.workdir / f"{name}{suffix}"
+        if path.is_file():
+            return FileResponse(path)
+    raise HTTPException(404, "项目未保存参考图")
+
+
 @app.get("/api/projects/{project_id}")
 def get_project(project_id: str):
     return _project(project_id).snapshot()
+
+
+@app.post("/api/projects/{project_id}/fork", status_code=201)
+def fork_project(project_id: str):
+    source = _project(project_id)
+    try:
+        return PROJECTS.fork(source).snapshot()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/canvas-agent", response_model=canvas_agent.CanvasAction)
+def instruct_canvas(project_id: str, req: canvas_agent.CanvasInstruction):
+    snap = _project(project_id).snapshot()
+    if not snap.get("active_round"):
+        raise HTTPException(409, "请先创建模型并等待画布加载")
+    message = req.message.strip()
+    if not message:
+        raise HTTPException(422, "请输入画布指令")
+    names = {part.name for part in req.parts}
+    context = {
+        "parts": [part.model_dump() for part in req.parts],
+        "selection": [name for name in req.selection if name in names],
+        "status": snap["status"],
+        "completed": bool(snap.get("active_revision")),
+        "mask_candidates": (snap.get("mask_chat") or {}).get("candidates", 0),
+    }
+    try:
+        return canvas_agent.plan(message, context)
+    except TripoError as exc:
+        raise HTTPException(502, "画布 Agent 请求失败，请检查 OpenAI 配置与网络") from exc
+    except ValidationError as exc:
+        raise HTTPException(502, "画布 Agent 返回了无效操作，请换种说法重试") from exc
+
+
+@app.post("/api/workflow-agent", response_model=workflow_agent.WorkflowPlan)
+def instruct_workflow(req: workflow_agent.WorkflowRequest):
+    if not req.message.strip():
+        raise HTTPException(422, "请输入工作流指令")
+    try:
+        return workflow_agent.plan(req)
+    except TripoError as exc:
+        raise HTTPException(502, "工作流 Agent 请求失败，请检查 OpenAI 配置与网络") from exc
+    except ValidationError as exc:
+        raise HTTPException(502, "工作流 Agent 返回了无效方案，请重试") from exc
 
 
 @app.get("/api/projects/{project_id}/events")
@@ -664,6 +854,10 @@ def _edited_mask_context(round_data: dict) -> str | None:
 def project_model(project_id: str):
     project = _project(project_id)
     snap = project.snapshot()
+    if not snap.get("active_round") and snap.get("generation"):
+        path = project.workdir / "generated.glb"
+        if path.is_file():
+            return FileResponse(path, media_type="model/gltf-binary")
     path = _current_geometry(project, snap)
     round_data = _active_round(snap)
     groups = round_data.get("part_merges", [])
@@ -776,6 +970,7 @@ def complete_project(project_id: str):
     project = _project(project_id)
     snap = project.snapshot()
     round_name = _active_round(snap)["name"]
+    _reserve_task(project, "complete", "准备补全模型")
     threading.Thread(
         target=_run_completion, args=(project, round_name, None), daemon=True
     ).start()
@@ -796,6 +991,7 @@ def retry_parts(project_id: str, req: RetryRequest):
     known = {part["name"] for part in target.get("parts", [])}
     if unknown := set(names) - known:
         raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
+    _reserve_task(project, "complete", "准备补全部件")
     threading.Thread(
         target=_run_completion, args=(project, target["name"], names), daemon=True
     ).start()
@@ -805,33 +1001,85 @@ def retry_parts(project_id: str, req: RetryRequest):
 # ---------------- 超级补全（独立建模） ----------------
 
 
-def _run_super_completion(project: Project, snap: dict, names: list[str], image, view_source: str) -> None:
+def _run_super_completion(project: Project, snap: dict, names: list[str], image, view_source: str,
+                          remaining=(), *, original_image: Path | None = None, prompt: str = "") -> None:
+    jobs = [(names, image), *remaining]
+    finished = []
     try:
-        result = generate_part_model(project.workdir, image, snap.get("generation") or {}, _progress(project),
-                                     view_source=view_source, snapshot=snap, part_names=names)
         target = _active_round(snap)
         reference = _active_result(snap)
         labels = _part_labels(target)
-        result.update(round_name=target["name"], part_names=names,
-                      alignment_reference={"glb": reference.get("assembled_glb") or target["viewer_glb"],
-                                           "replacement_sources": reference.get("replacement_sources", {})},
-                      label=" + ".join(dict.fromkeys(labels.get(name, name) for name in names)))
-        result.update(apply_part_model(project.workdir, snap, result, persist=False))
         manifest_path = project.workdir / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest.setdefault("super_completions", []).append(result)
-        manifest["credits"] = float(manifest.get("credits", 0)) + result["credits"]
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        report = _progress(project)
+        for index, (members, mask) in enumerate(jobs):
+            label = " + ".join(dict.fromkeys(labels.get(name, name) for name in members))
 
-        def save(data):
-            data.setdefault("super_completions", []).append(result)
-            data.update(status="success", stage="completed", progress=100,
-                        message="超级补全已生成，请在结果窗口中预览并选择是否应用", error=None,
-                        credits=float(data.get("credits", 0)) + result["credits"])
+            def progress(stage, pct, message):
+                report(stage, int((index * 100 + min(pct, 99)) / len(jobs)), f"{index + 1}/{len(jobs)} · {label} · {message}")
 
-        project.mutate(save)
+            progress("super_complete", 0, "准备生成")
+            source_options = {}
+            if original_image is not None:
+                def review(result_id):
+                    _wait_for_super_reference(project, result_id, label, index, len(jobs))
+                source_options = {"original_image": original_image, "prompt": f"当前部件标签：{label}。{prompt}",
+                                  "review_reference": review}
+            result = generate_part_model(project.workdir, mask, snap.get("generation") or {}, progress,
+                                         view_source=view_source, snapshot=snap, part_names=members,
+                                         cancel_check=project.cancel_requested, **source_options)
+            result.update(round_name=target["name"], part_names=members, label=label,
+                          alignment_reference={"glb": reference.get("assembled_glb") or target["viewer_glb"],
+                                               "replacement_sources": reference.get("replacement_sources", {})})
+            result.update(apply_part_model(project.workdir, snap, result, persist=False))
+            with project._lock:
+                if project.cancel_requested():
+                    raise PipelineCancelled("已停止")
+                manifest.setdefault("super_completions", []).append(result)
+                manifest["credits"] = float(manifest.get("credits", 0)) + result["credits"]
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                finished.append(result["id"])
+
+                def save(data):
+                    data.setdefault("super_completions", []).append(result)
+                    data.update(super_batch_results=list(finished),
+                                credits=float(data.get("credits", 0)) + result["credits"])
+
+                project.mutate(save)
+        project.finish_task(lambda data: data.update(
+            status="success", stage="completed", progress=100,
+            message=f"超级补全已生成，共 {len(finished)} 个结果", error=None,
+        ))
     except Exception as exc:
-        _fail(project, exc)
+        if not finished:
+            _fail(project, exc)
+        else:
+            project.finish_task(lambda data: data.update(
+                status="success", stage="completed",
+                message=f"已生成 {len(finished)}/{len(jobs)} 个结果，后续任务中断",
+                error=f"{type(exc).__name__}: {exc}",
+            ))
+
+
+def _wait_for_super_reference(project: Project, result_id: str, label: str, index: int, count: int) -> None:
+    with project._lock:
+        if project.cancel_requested():
+            raise PipelineCancelled("已停止")
+        project.update(stage="super_reference", progress=int((index * 100 + 44) / count),
+                       message=f"{index + 1}/{count} · {label} · 等待确认四视图",
+                       super_reference={"id": result_id, "label": label, "approved": False})
+    deadline = time.monotonic() + 30 * 60
+    try:
+        while time.monotonic() < deadline:
+            with project._lock:
+                if project.cancel_requested():
+                    raise PipelineCancelled("已停止")
+                if project.data["super_reference"]["approved"]:
+                    return
+            time.sleep(0.35)
+        raise TimeoutError("等待确认参考图超时")
+    finally:
+        project.update(super_reference=None)
 
 
 @app.post("/api/projects/{project_id}/super-complete", status_code=202)
@@ -839,6 +1087,15 @@ def super_complete_project(project_id: str, req: SuperCompleteRequest):
     _check_key()
     view_source = req.view_source
     project = _project(project_id)
+    original_image = None
+    prompt = req.prompt.strip()
+    if view_source == "original":
+        if not prompt:
+            raise HTTPException(422, "请填写部件补全提示词")
+        original_image = next((project.workdir / f"input{suffix}" for suffix in ALLOWED_IMAGE_SUFFIXES
+                               if (project.workdir / f"input{suffix}").is_file()), None)
+        if original_image is None:
+            raise HTTPException(422, "当前项目未保存原始上传图，请选择其他建模来源")
     # Reserve the project before dispatch, so double clicks cannot submit twice.
     with project._lock:
         snap = project.snapshot()
@@ -850,19 +1107,54 @@ def super_complete_project(project_id: str, req: SuperCompleteRequest):
         grouped = {name for members in groups.values() for name in members}
         known = {part["name"] for part in _active_result(snap).get("parts", [])}
         visible = (known - grouped) | {name for name, members in groups.items() if known.intersection(members)}
-        if len(req.part_names) != 1 or not set(req.part_names).issubset(visible):
-            raise HTTPException(422, "请单选当前模型中的一个部件或合并组")
-        names = list(dict.fromkeys(name for selection in req.part_names for name in groups.get(selection, [selection])))
+        selections = list(dict.fromkeys(req.part_names))
+        if not selections or not set(selections).issubset(visible):
+            raise HTTPException(422, "请选择当前模型中的部件或合并组")
         origins = _active_result(snap).get("replacement_sources", {})
-        names = list(dict.fromkeys(member for name in names for member in origins.get(name, [name])))
+        jobs = []
+        covered = set()
         try:
-            image = extract_part_mask(target, names) if view_source in {"ai", "direct"} else None
+            for selection in selections:
+                names = list(dict.fromkeys(member for name in groups.get(selection, [selection])
+                                          for member in origins.get(name, [name])))
+                if covered.intersection(names):
+                    raise ValueError("所选标签包含重复的原始部件，请调整选择")
+                covered.update(names)
+                image = extract_part_mask(target, names) if view_source in {"ai", "direct", "original"} else None
+                jobs.append((names, image))
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
         project.update(status="running", stage="super_complete", progress=0,
-                       message="准备多视图 Mask 并生成独立模型", error=None)
-    threading.Thread(target=_run_super_completion, args=(project, snap, names, image, view_source), daemon=True).start()
+                       message="准备多视图 Mask 并生成独立模型", error=None, super_batch_results=[])
+    names, image = jobs[0]
+    args = (project, snap, names, image, view_source)
+    if len(jobs) > 1:
+        args += (jobs[1:],)
+    kwargs = {"original_image": original_image, "prompt": prompt} if original_image is not None else {}
+    threading.Thread(target=_run_super_completion, args=args, kwargs=kwargs, daemon=True).start()
     return {"status": "running"}
+
+
+@app.get("/api/projects/{project_id}/super-reference/{reference_id}")
+def super_reference_image(project_id: str, reference_id: str):
+    project = _project(project_id)
+    review = project.snapshot().get("super_reference")
+    if not re.fullmatch(r"[0-9a-f]{32}", reference_id) or not review or review["id"] != reference_id:
+        raise HTTPException(404, "当前没有这张待确认的参考图")
+    return FileResponse(project.workdir / "super_completions" / reference_id / "input.png", media_type="image/png")
+
+
+@app.post("/api/projects/{project_id}/super-reference/{reference_id}/approve")
+def approve_super_reference(project_id: str, reference_id: str):
+    project = _project(project_id)
+    with project._lock:
+        snap = project.snapshot()
+        review = snap.get("super_reference")
+        if (snap["status"] != "running" or snap.get("cancel_requested")
+                or not review or review["id"] != reference_id):
+            raise HTTPException(409, "此参考图已结束确认")
+        project.update(super_reference={**review, "approved": True}, message="参考图已确认，准备生成多视图")
+    return {"ok": True}
 
 
 def _apply_super_result(project: Project, result: dict, placement: dict | None = None) -> dict:
@@ -930,7 +1222,7 @@ def super_completion_artifact(project_id: str, result_id: str, artifact: str, pl
 
 def _run_smart_uv(project: Project, bake: bool | None) -> None:
     try:
-        result = run_smart_uv(project.workdir, _progress(project), bake=bake)
+        result = run_smart_uv(project.workdir, _progress(project), cancel_check=project.cancel_requested, bake=bake)
 
         def save(data):
             target = _round(data, result["round"])
@@ -950,7 +1242,7 @@ def _run_smart_uv(project: Project, bake: bool | None) -> None:
                 credits=float(data.get("credits", 0.0)) + result["credits"],
             )
 
-        project.mutate(save)
+        project.finish_task(save)
     except Exception as exc:
         _fail(project, exc)
 
@@ -1177,6 +1469,8 @@ def get_settings():
         ),
         "smart_uv_staging": bool(config.TRIPO_INTL_STAGING_API_KEY or config.TRIPO_MOCK),
         "key_masked": _masked_key(),
+        "tripo_region": config.tripo_region(),
+        "tripo_saved_regions": [region for region in config.TRIPO_REGIONS if config.tripo_region_key(region)],
         "proxy": config.TRIPO_PROXY or None,
         "proxy_effective": config.resolve_proxy(),
     }
@@ -1185,38 +1479,50 @@ def get_settings():
 class ApiKeyRequest(BaseModel):
     api_key: str
     verify: bool = True  # 保存前调余额接口校验密钥有效性
+    region: Literal["cn", "intl"] | None = None
 
 
 @app.post("/api/settings/api-key")
 def set_api_key(req: ApiKeyRequest):
     """保存 Tripo API Key（写入 .env 并即时生效）。空串清除密钥。"""
     key = req.api_key.strip()
+    if req.region and not key:
+        key = config.tripo_region_key(req.region)
+        if not key:
+            raise HTTPException(400, "请填写所选站点的正式 Tripo API Key")
+    if any(char.isspace() for char in key):
+        raise HTTPException(400, "Tripo API Key 应为单行且不含空格")
     balance: float | None = None
 
-    if key and req.verify:
-        # 与 TripoClient 一致：短连接超时 + .ai/.com 双域名回退，避免本地直连 .ai 卡死。
+    if key and (req.verify or req.region):
         from core.tripo_client import TripoClient
 
         try:
-            client = TripoClient(api_key=key, timeout=20.0)
-            data = client.balance()
+            client = TripoClient(api_key=key, base_url=config.TRIPO_REGIONS.get(req.region),
+                                 timeout=20.0, allow_region_fallback=False)
+            try:
+                data = client.balance()
+            finally:
+                client.close()
         except Exception as e:
             from core.errors import TripoError
 
             if isinstance(e, TripoError):
-                detail = str(e)
-                if e.suggestion:
-                    detail = f"{detail}（建议：{e.suggestion}）"
-                raise HTTPException(502 if "连接" in detail else 400, detail)
-            raise HTTPException(502, f"无法连接 Tripo 验证密钥: {e}")
+                from core.errors import TripoConnectionError
+
+                if isinstance(e, TripoConnectionError):
+                    raise HTTPException(502, f"无法连接所选 Tripo 站点（{client.base_url}）") from e
+                raise HTTPException(400, f"所选 Tripo 站点未通过密钥验证：{e}") from e
+            raise HTTPException(502, "无法验证所选站点的 Tripo 密钥") from e
         balance = float(data.get("balance") or 0)
 
-    config.set_api_key(key)
+    config.set_api_key(key, req.region)
     return {
         "ok": True,
         "mock": config.TRIPO_MOCK,
         "has_key": bool(config.TRIPO_API_KEY),
         "key_masked": _masked_key(),
+        "tripo_region": config.tripo_region(),
         "balance": balance,
     }
 

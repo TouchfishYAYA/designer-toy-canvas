@@ -72,6 +72,9 @@ class PipelineOptions:
     model_quality: str = "high"
     face_limit: int | None = None
     completion_mode: str = "quick_cap"
+    model_seed: int | None = None
+    auto_size: bool = False
+    geometry_quality: str = "standard"
 
 
 @dataclass
@@ -284,6 +287,55 @@ def _store_generation(
     return generation
 
 
+def run_generate_base(
+    workdir: str | Path,
+    image_path: str | Path,
+    options: PipelineOptions | None = None,
+    progress: ProgressFn = lambda *a: None,
+    cancel_check: CancelCheck | None = None,
+    *,
+    client=None,
+    standalone: bool = False,
+) -> dict:
+    """生成并保存可供多个分割轮次复用的基模。"""
+    opts = _resolve_options(options)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    manifest = _read_manifest(workdir)
+    if manifest.get("generation") is not None:
+        raise ValueError("项目已经生成基模")
+    client = client or make_client()
+    progress("upload", 2, "上传图片")
+    image_token = client.upload_file(image_path)
+    gen_model = LOW_POLY_MODEL if opts.model_quality == "low" else HIGH_POLY_MODEL
+    quality_name = "低模" if opts.model_quality == "low" else "高模"
+    label = f"生成{quality_name}基础模型"
+    progress("generate", 5, label)
+    controls = {}
+    if opts.model_seed is not None:
+        controls["model_seed"] = opts.model_seed
+    if opts.auto_size:
+        controls["auto_size"] = True
+    if opts.model_quality == "high" and opts.geometry_quality != "standard":
+        controls["geometry_quality"] = opts.geometry_quality
+    task_id = client.image_to_model(
+        image_token, model=gen_model, texture=False, pbr=False, face_limit=int(opts.face_limit), **controls,
+    )
+    # In a combined job the remaining progress belongs to segmentation.
+    download_at = 95 if standalone else 38
+    task = client.wait(task_id, _stage_progress(progress, "generate", 5, download_at, label), cancel_check)
+    progress("generate", download_at, f"下载{quality_name}基模")
+    generation = _store_generation(
+        client, manifest, workdir, task, image_path, image_token,
+        gen_model=gen_model, model_quality=opts.model_quality, face_limit=int(opts.face_limit),
+        credits=float(task.get("credits_consumed") or 0),
+    )
+    generation.update(controls)
+    manifest["credits"] = float(manifest.get("credits", 0.0)) + generation["credits"]
+    _write_manifest(workdir, manifest)
+    return generation
+
+
 def run_smart_segment_round(
     workdir: str | Path,
     options: PipelineOptions | None = None,
@@ -315,39 +367,14 @@ def run_smart_segment_round(
     client = client or make_client()
 
     generation = manifest.get("generation")
-    image_token = None
     seg_lo = 5
     if generation is None:
         if image_path is None:
             raise ValueError("首轮智能分割必须提供 image_path")
-        progress("upload", 2, "上传图片")
-        image_token = client.upload_file(image_path)
-        gen_model = LOW_POLY_MODEL if opts.model_quality == "low" else HIGH_POLY_MODEL
+        run_generate_base(workdir, image_path, opts, progress, cancel_check, client=client)
+        manifest = _read_manifest(workdir)
+        generation = manifest["generation"]
         quality_name = "低模" if opts.model_quality == "low" else "高模"
-        gen_label = f"生成{quality_name}基础模型"
-        progress("generate", 5, gen_label)
-        # 先生成纯几何，若用户需要贴图则在分割结果上调用 models/texture，
-        # 避免为分割前即将被替换的网格重复付费。
-        gen_task_id = client.image_to_model(
-            image_token,
-            model=gen_model,
-            texture=False,
-            pbr=False,
-            face_limit=int(opts.face_limit),
-        )
-        gen_task = client.wait(
-            gen_task_id,
-            _stage_progress(progress, "generate", 5, 38, gen_label),
-            cancel_check,
-        )
-        progress("generate", 38, f"下载{quality_name}基模")
-        generation = _store_generation(
-            client, manifest, workdir, gen_task, image_path, image_token,
-            gen_model=gen_model, model_quality=opts.model_quality,
-            face_limit=int(opts.face_limit),
-            credits=float(gen_task.get("credits_consumed") or 0),
-        )
-        manifest["credits"] = float(manifest.get("credits", 0.0)) + generation["credits"]
         progress("upload", 42, "上传基模")
         source = client.upload_file(generation["generated_glb"])
         generation["base_file_token"] = source
@@ -428,6 +455,7 @@ def run_mask_generate(
     retry: bool = False,
     edited_mask_context: str | None = None,
     edited_mask: Path | bytes | None = None,
+    reference_image: Path | None = None,
 ) -> dict:
     """OpenAI 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
 
@@ -444,8 +472,8 @@ def run_mask_generate(
     chat = manifest.setdefault(
         "mask_chat", {"messages": [], "candidates": 0, "credits": 0.0}
     )
-    base_image = None
-    if generation:
+    base_image = reference_image
+    if base_image is None and generation:
         for key in ("rendered_image", "image_path"):
             value = generation.get(key)
             if value and Path(value).exists():
@@ -558,6 +586,7 @@ def run_reference_mask_segment_round(
     cancel_check: CancelCheck | None = None,
     *,
     client=None,
+    mask_label_colors: dict[str, str] | None = None,
 ) -> SegmentRoundResult:
     """参考原图生成基模，再用用户上传的分割图执行 v2 网格分割。
 
@@ -565,11 +594,7 @@ def run_reference_mask_segment_round(
     image-to-model(reference image) → mesh/segment(input=生成任务, ref_image=mask)。
     ref_image 模式下粒度与连通域参数均无效，不向 mesh/segment 发送它们。
     """
-    opts = _resolve_options(options)
     workdir = Path(workdir)
-    manifest = _read_manifest(workdir)
-    if manifest.get("generation") is not None:
-        raise ValueError("项目已经生成基模，不能重复执行 Mask 首轮建模")
 
     image_path = Path(image_path)
     mask_path = Path(mask_path)
@@ -579,46 +604,14 @@ def run_reference_mask_segment_round(
         raise ValueError(f"分割图不存在: {mask_path}")
 
     client = client or make_client()
-    progress("upload", 2, "上传参考图")
-    image_token = client.upload_file(image_path)
-    gen_model = LOW_POLY_MODEL if opts.model_quality == "low" else HIGH_POLY_MODEL
-    quality_name = "低模" if opts.model_quality == "low" else "高模"
-    gen_label = f"根据参考图生成{quality_name}基础模型"
-    progress("generate", 5, gen_label)
-    gen_task_id = client.image_to_model(
-        image_token,
-        model=gen_model,
-        texture=False,
-        pbr=False,
-        face_limit=int(opts.face_limit),
-    )
-    gen_task = client.wait(
-        gen_task_id,
-        _stage_progress(progress, "generate", 5, 38, gen_label),
-        cancel_check,
-    )
-    progress("generate", 38, f"下载{quality_name}基模")
-    generation = _store_generation(
-        client,
-        manifest,
-        workdir,
-        gen_task,
-        image_path,
-        image_token,
-        gen_model=gen_model,
-        model_quality=opts.model_quality,
-        face_limit=int(opts.face_limit),
-        credits=float(gen_task.get("credits_consumed") or 0),
-    )
-    manifest["credits"] = float(manifest.get("credits", 0.0)) + generation["credits"]
-    # 建模已经产生费用和可复用产物；即便后续 Mask 分割失败也应立即保存。
-    _write_manifest(workdir, manifest)
+    run_generate_base(workdir, image_path, options, progress, cancel_check, client=client)
 
     return run_mask_segment_round(
         workdir,
         progress,
         cancel_check,
         mask_path=mask_path,
+        mask_label_colors=mask_label_colors,
         client=client,
         upload_progress=42,
         segment_start=45,
@@ -631,6 +624,7 @@ def run_mask_segment_round(
     cancel_check: CancelCheck | None = None,
     *,
     mask_path: str | Path | None = None,
+    mask_label_colors: dict[str, str] | None = None,
     round_name: str | None = None,
     client=None,
     upload_progress: int = 6,
@@ -649,7 +643,7 @@ def run_mask_segment_round(
         raise ValueError("基模尚未生成，无法按 Mask 重新分割")
     chat = manifest.get("mask_chat") or {}
     candidate_labels = None
-    label_colors = {}
+    label_colors = mask_label_colors or {}
     if mask_path is None:
         count = int(chat.get("candidates", 0))
         if not count:
@@ -1013,16 +1007,15 @@ def run_texture(
         source = client.upload_file(entry["segment_glb"])
 
     label = "生成贴图"
-    progress("texture", 8, label)
+    progress("texture", 8, "正在提交贴图任务")
     task_id = client.texture_model(
         source,
         texture_prompt=texture_prompt,
         pbr=pbr,
         texture_quality=texture_quality,
     )
-    task = client.wait(
-        task_id, _stage_progress(progress, "texture", 8, 90, label), cancel_check
-    )
+    progress("texture", 9, "Tripo 已接收，正在等待贴图")
+    task = client.wait(task_id, _stage_progress(progress, "texture", 9, 90, label), cancel_check)
     output = task.get("output") or {}
     model_url = output.get("model_url")
     if not model_url:

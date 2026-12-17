@@ -129,6 +129,14 @@ def generate_segment_labels(
         # GPT-5.x 的推理 token 也计入上限；太小会导致最终 content 为空。
         "max_completion_tokens": 4000,
     }
+    labels = _clean_labels(chat_completion(payload) or "")
+    if not labels:
+        raise TripoError("OpenAI 返回了空的标签列表")
+    return labels
+
+
+def chat_completion(payload: dict) -> str | None:
+    """使用项目配置调用 Chat Completions，返回助手文本。"""
     try:
         response = httpx.post(
             f"{config.OPENAI_BASE_URL}/chat/completions",
@@ -151,7 +159,6 @@ def generate_segment_labels(
         raw = response.json()["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise TripoError(f"OpenAI 响应格式异常: {response.text[:300]}") from exc
-    labels = _clean_labels(raw or "")
-    if not labels:
-        raise TripoError("OpenAI 返回了空的标签列表")
-    return labels
+    if raw is not None and not isinstance(raw, str):
+        raise TripoError("OpenAI 助手文本格式异常")
+    return raw

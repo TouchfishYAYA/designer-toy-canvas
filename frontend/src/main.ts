@@ -5,6 +5,7 @@ import {
   exportAndDownload,
   getProject,
   getSettings,
+  instructCanvas,
   maskCandidateUrl,
   maskChat,
   maskUrl,
@@ -24,12 +25,15 @@ import {
   textureProject,
   texturedModelUrl,
   uvPreviewUrl,
+  type CanvasAction,
   type PartInfo,
   type ProjectSnapshot,
   type SegmentRound,
   type SuperPlacement,
 } from "./api";
 import { Viewer } from "./Viewer";
+import { WorkflowCanvas } from "./WorkflowCanvas";
+import { resolveParts, type PreviewRequest } from "./workflowNodes";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
@@ -158,16 +162,26 @@ function toggleActionPop(target: HTMLElement): void {
   const shouldOpen = target.hidden;
   for (const pop of document.querySelectorAll<HTMLElement>(".pop")) pop.hidden = true;
   target.hidden = !shouldOpen;
+  agentBtn.setAttribute("aria-expanded", String(!agentPop.hidden));
 }
 
 const refinePop = $("refine-pop");
 const viewPop = $("view-pop");
+const agentPop = $("canvas-agent-pop");
+const agentBtn = $<HTMLButtonElement>("canvas-agent-btn");
+const agentInput = $<HTMLInputElement>("canvas-agent-input");
+const agentSend = $<HTMLButtonElement>("canvas-agent-send");
+const agentStatus = $("canvas-agent-status");
 
 $<HTMLButtonElement>("refine-btn").addEventListener("click", () => {
   toggleActionPop(refinePop);
 });
 $<HTMLButtonElement>("view-btn").addEventListener("click", () => {
   toggleActionPop(viewPop);
+});
+agentBtn.addEventListener("click", () => {
+  toggleActionPop(agentPop);
+  if (!agentPop.hidden) agentInput.focus();
 });
 
 async function perform(action: () => Promise<void>): Promise<void> {
@@ -203,15 +217,7 @@ function currentParts(snap: ProjectSnapshot): PartInfo[] {
   return visible;
 }
 
-function renderLabels(snap: ProjectSnapshot): void {
-  const round = activeRound(snap);
-  if (!round) {
-    labelsBar.hidden = true;
-    return;
-  }
-  labelsBar.hidden = false;
-  maskThumb.src = round.mask_image && projectId ? maskUrl(projectId) : "";
-  ($("mask-thumb-btn") as HTMLButtonElement).hidden = !round.mask_image;
+function canvasPartLabels(round: SegmentRound): Map<string, string> {
   const partNames = new Set(viewer.parts.map((part) => part.name));
   const aliases = new Map(Object.entries(round.part_labels ?? {}));
   const labels = (round.prompt ?? "")
@@ -238,9 +244,20 @@ function renderLabels(snap: ProjectSnapshot): void {
     if (labelsByPart.has(name)) continue;
     labelsByPart.set(name, mergedLabels.get(name) ?? originalLabel(name));
   }
+  return labelsByPart;
+}
 
+function renderLabels(snap: ProjectSnapshot): void {
+  const round = activeRound(snap);
+  if (!round) {
+    labelsBar.hidden = true;
+    return;
+  }
+  labelsBar.hidden = false;
+  maskThumb.src = round.mask_image && projectId ? maskUrl(projectId) : "";
+  ($("mask-thumb-btn") as HTMLButtonElement).hidden = !round.mask_image;
   const partsByLabel = new Map<string, string[]>();
-  for (const [name, label] of labelsByPart) {
+  for (const [name, label] of canvasPartLabels(round)) {
     const names = partsByLabel.get(label);
     if (names) names.push(name);
     else partsByLabel.set(label, [name]);
@@ -412,7 +429,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   renderMaskChat(snap);
   renderSuperResults(snap);
   const previousResults = previousSnapshot?.super_completions?.length ?? 0;
-  if (previousSnapshot && snap.status === "success" && (snap.super_completions?.length ?? 0) > previousResults) {
+  if (previousSnapshot?.id === snap.id && snap.status === "success" && (snap.super_completions?.length ?? 0) > previousResults) {
     const latest = snap.super_completions?.[snap.super_completions.length - 1];
     if (latest) {
       superResults.value = latest.id;
@@ -427,9 +444,27 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
 
   // 还没有任何分割成果时只留进度/错误提示；已有成果则即使本轮失败也照常展示模型。
   if (!snap.active_round) {
-    uploadCard.hidden = snap.status !== "failed";
+    uploadCard.hidden = snap.status !== "failed" && snap.status !== "cancelled";
     actionBar.hidden = true;
     renderLabels(snap);
+    if (snap.generation && snap.status === "success") {
+      const key = `${snap.id}:base`;
+      if (loadedKey !== key) {
+        loadedKey = key;
+        loadingModel = viewer.load(modelUrl(snap.id));
+      }
+      const model = loadingModel;
+      if (model) {
+        try {
+          await model;
+        } catch (error) {
+          if (loadedKey === key) loadedKey = null;
+          toast(error instanceof Error ? error.message : String(error));
+        } finally {
+          if (loadingModel === model) loadingModel = null;
+        }
+      }
+    }
     return;
   }
 
@@ -458,7 +493,6 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
     loadingModel = viewer.load(
       textured ? texturedModelUrl(projectId) : modelUrl(projectId),
       preserveView,
-      !preserveView && revision?.completion_mode !== "super",
     );
   }
   const model = loadingModel;
@@ -502,11 +536,14 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
 }
 
 function receiveSnapshot(snap: ProjectSnapshot): void {
+  if (snap.id !== projectId) return;
   void renderState(snap);
 }
 
 function openProject(id: string): void {
   projectId = id;
+  if (!agentPop.hidden) toggleActionPop(agentPop);
+  agentStatus.textContent = "";
   history.replaceState(null, "", `?project=${encodeURIComponent(id)}`);
   maskChatKey = "";
   maskChatMsgs.innerHTML = "";
@@ -739,7 +776,7 @@ async function showSuperResult(preserveView = false): Promise<void> {
   $("super-input-caption").textContent = result?.view_source === "direct"
     ? "直接使用截取的 Mask 建模"
     : result?.view_source
-      ? `${result.view_source === "ai" ? "AI 推测" : "模型渲染"} · 左上正面 / 右上左侧 / 左下背面 / 右下右侧`
+      ? `${result.view_source === "original" ? "原图＋提示词" : result.view_source === "ai" ? "AI 推测" : "模型渲染"} · 左上正面 / 右上左侧 / 左下背面 / 右下右侧`
     : "本次建模输入（单视图）";
   $<HTMLAnchorElement>("super-image-download").href = image;
   $<HTMLAnchorElement>("super-model-download").href = superArtifactUrl(projectId, superResults.value, "model");
@@ -760,12 +797,12 @@ async function showSuperResult(preserveView = false): Promise<void> {
     const viewKey = `${placementKey}:${canPlace ? "scene" : "model"}`;
     let keepCamera = preserveView && superLoadedViewKey === viewKey;
     if (!keepCamera && artifact === "placed") {
-      await superViewer.load(superArtifactUrl(projectId, superResults.value, "scene", placement), false, false);
+      await superViewer.load(superArtifactUrl(projectId, superResults.value, "scene", placement));
       if (requestId !== superPreviewRequest) return;
       keepCamera = true;
     }
     const model = superArtifactUrl(projectId, superResults.value, artifact, placement);
-    await superViewer.load(model, keepCamera, false);
+    await superViewer.load(model, keepCamera);
     if (requestId !== superPreviewRequest) return;
     superLoadedViewKey = viewKey;
     superPreviewReady = true;
@@ -879,7 +916,7 @@ recolorBtn.addEventListener("click", () => void perform(async () => {
       mergesKey = `${projectId}:rev:${snapshot.active_round}:${snapshot.active_revision}:${recolorNonce}:`;
       loadedKey = `${mergesKey}:${JSON.stringify(activeRound(snapshot)?.part_merges ?? [])}`;
     }
-    await viewer.load(modelUrl(projectId), true, false);
+    await viewer.load(modelUrl(projectId), true);
     if (snapshot) renderLabels(snapshot);
     renderPartCard();
   } finally {
@@ -889,10 +926,17 @@ recolorBtn.addEventListener("click", () => void perform(async () => {
 
 // ---------------- 视图工具 ----------------
 
-explodeSlider.addEventListener("input", () => {
-  const t = Number(explodeSlider.value) / 100;
-  viewer.setExplode(t);
-  explodeVal.textContent = `${explodeSlider.value}%`;
+function setExplodePercent(percent: number): void {
+  viewer.setExplode(percent / 100);
+  explodeSlider.value = String(percent);
+  explodeVal.textContent = `${percent}%`;
+}
+
+explodeSlider.addEventListener("input", () => setExplodePercent(Number(explodeSlider.value)));
+$("assemble-view").addEventListener("click", () => {
+  setExplodePercent(0);
+  viewer.setIsolation(false);
+  renderPartCard();
 });
 
 resetBtn.addEventListener("click", () => {
@@ -900,16 +944,107 @@ resetBtn.addEventListener("click", () => {
   isolateBtn.textContent = "隔离查看";
 });
 
-gridBtn.addEventListener("click", () => {
-  const visible = !viewer.gridVisible;
+function setGridVisible(visible: boolean): void {
   viewer.setGridVisible(visible);
   gridBtn.classList.toggle("active", visible);
-});
+}
 
-wireBtn.addEventListener("click", () => {
-  const on = !viewer.wireframe;
-  viewer.setWireframe(on);
-  wireBtn.classList.toggle("active", on);
+function setWireframe(visible: boolean): void {
+  viewer.setWireframe(visible);
+  wireBtn.classList.toggle("active", visible);
+}
+
+gridBtn.addEventListener("click", () => setGridVisible(!viewer.gridVisible));
+wireBtn.addEventListener("click", () => setWireframe(!viewer.wireframe));
+
+async function runCanvasAction(snap: ProjectSnapshot, command: CanvasAction): Promise<string> {
+  switch (command.action) {
+    case "reply":
+      return command.message;
+    case "explode":
+      setExplodePercent(command.percent);
+      return `分离程度已设为 ${command.percent}%`;
+    case "reset":
+      viewer.reset();
+      return "已重置视角";
+    case "grid":
+      setGridVisible(command.visible);
+      return command.visible ? "已显示辅助网格" : "已隐藏辅助网格";
+    case "wireframe":
+      setWireframe(command.visible);
+      return command.visible ? "已显示网格线" : "已隐藏网格线";
+    case "show_all":
+      viewer.setIsolation(false);
+      renderPartCard();
+      return "已显示全部部件";
+    case "select":
+    case "isolate": {
+      const available = new Set(viewer.parts.map(({ name }) => name));
+      if (command.names.some((name) => !available.has(name))) {
+        throw new Error("当前画布找不到指定部件，请重试");
+      }
+      viewer.setSelection(command.names);
+      viewer.setIsolation(command.action === "isolate");
+      renderPartCard();
+      return command.action === "isolate" ? "已隔离指定部件" : "已选中指定部件";
+    }
+  }
+
+  if (snap.status === "running") throw new Error("有任务正在运行，请稍候");
+  switch (command.action) {
+    case "complete":
+      if (snap.active_revision) return "当前模型已补全";
+      await completeProject(snap.id);
+      return "已提交模型补全";
+    case "smart_uv":
+      await smartUvProject(snap.id);
+      return "已提交智能 UV";
+    case "texture":
+      await textureProject(snap.id, { pbr: command.pbr, quality: command.quality });
+      return "已提交贴图任务";
+    case "resegment":
+      await resegmentProject(snap.id, { granularity: command.granularity, hint: command.hint ?? undefined });
+      return "已提交重新分割";
+    case "generate_mask":
+      await maskChat(snap.id, command.message);
+      maskChatPanel.hidden = false;
+      return "已提交 Mask 生成，可在对话调 Mask 面板查看候选";
+    case "apply_mask":
+      await segmentWithMask(snap.id);
+      return "已提交 Mask 重新分割";
+  }
+}
+
+$<HTMLFormElement>("canvas-agent-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const message = agentInput.value.trim();
+  const snap = snapshot;
+  const round = snap && activeRound(snap);
+  const modelKey = loadedKey;
+  if (!message || agentSend.disabled) return;
+  if (!snap || !round || snap.id !== projectId || !modelKey || loadingModel) {
+    agentStatus.textContent = "请等待模型加载";
+    return;
+  }
+  const parts = Array.from(canvasPartLabels(round), ([name, label]) => ({ name, label }));
+  agentSend.disabled = true;
+  agentStatus.textContent = "正在理解指令…";
+  try {
+    const command = await instructCanvas(snap.id, message, parts, [...viewer.selection]);
+    const current = snapshot;
+    if (projectId !== snap.id) return;
+    if (!current || current.id !== snap.id || loadedKey !== modelKey || loadingModel) {
+      throw new Error("画布内容已更新，请重新发送指令");
+    }
+    const status = await runCanvasAction(current, command);
+    if (projectId !== snap.id) return;
+    agentStatus.textContent = status;
+    if (command.action !== "reply" && agentInput.value.trim() === message) agentInput.value = "";
+  } catch (error) {
+    if (projectId === snap.id) agentStatus.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    agentSend.disabled = false;
+  }
 });
 
 const lightingPop = $("lighting-pop");
@@ -1221,19 +1356,44 @@ guideOverlay.addEventListener("click", (e) => {
   if (e.target === guideOverlay) setGuideOpen(false);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !guideOverlay.hidden) setGuideOpen(false);
+  if (e.key !== "Escape") return;
+  if (!guideOverlay.hidden) {
+    setGuideOpen(false);
+  } else if (!agentPop.hidden) {
+    toggleActionPop(agentPop);
+    agentBtn.focus();
+  }
 });
 
 // ---------------- API Key 设置 ----------------
 
 const settingsOverlay = $("settings-overlay");
+document.body.append(settingsOverlay);
 const keyBadge = $<HTMLButtonElement>("key-badge");
 const settingsStatus = $("settings-status");
 const proxyInput = $<HTMLInputElement>("proxy-input");
+const regionInput = $<HTMLSelectElement>("tripo-region");
+const keyInput = $<HTMLInputElement>("api-key-input");
+const settingsSave = $<HTMLButtonElement>("settings-save");
+let activeTripoRegion = "custom";
+let savedTripoRegions: string[] = [];
+
+function updateRegionFields(): void {
+  const region = regionInput.value;
+  const domain = region === "cn" ? "tripo3d.com" : "tripo3d.ai";
+  $<HTMLAnchorElement>("tripo-console-link").href = `https://developers.${domain}/en/keys`;
+  keyInput.placeholder = savedTripoRegions.includes(region) ? "留空使用本机已保存的密钥" : "输入所选站点的正式 API Key";
+}
+
+regionInput.addEventListener("change", updateRegionFields);
 
 async function refreshSettings(): Promise<void> {
   try {
     const settings = await getSettings();
+    activeTripoRegion = settings.tripo_region ?? "custom";
+    savedTripoRegions = settings.tripo_saved_regions ?? [];
+    regionInput.value = activeTripoRegion;
+    updateRegionFields();
     hasKey = settings.has_key || settings.mock;
     hasOpenAI = settings.openai_ready || settings.mock;
     maskChatBtn.title = hasOpenAI
@@ -1242,7 +1402,7 @@ async function refreshSettings(): Promise<void> {
     keyBadge.textContent = settings.mock
       ? "本地演示模式"
       : settings.has_key
-        ? "Tripo 已连接"
+        ? (activeTripoRegion === "intl" ? "Tripo 国际站" : activeTripoRegion === "cn" ? "Tripo 国内站" : "Tripo 已连接")
         : "设置 API Key";
     keyBadge.classList.toggle("ok", hasKey);
     proxyInput.value = settings.proxy ?? "";
@@ -1261,24 +1421,33 @@ function openSettings(): void {
   settingsOverlay.hidden = false;
   settingsStatus.textContent = "";
   void refreshSettings();
-  $<HTMLInputElement>("api-key-input").focus();
+  regionInput.focus();
 }
 
 keyBadge.addEventListener("click", openSettings);
 $("settings-close").addEventListener("click", () => {
+  keyInput.value = "";
   settingsOverlay.hidden = true;
 });
-$("settings-save").addEventListener("click", () => void (async () => {
-  const input = $<HTMLInputElement>("api-key-input");
+settingsSave.addEventListener("click", () => void (async () => {
+  const region = regionInput.value;
+  const key = keyInput.value.trim();
+  const switching = region !== activeTripoRegion;
+  if (switching && !key && !savedTripoRegions.includes(region)) {
+    settingsStatus.textContent = "请填写所选站点的正式 Tripo API Key。";
+    keyInput.focus();
+    return;
+  }
+  settingsSave.disabled = true;
   settingsStatus.textContent = "验证中…";
   try {
     await saveProxy(proxyInput.value.trim());
-    if (input.value.trim()) {
-      const result = await saveApiKey(input.value.trim());
+    if (key || switching) {
+      const result = await saveApiKey(key, region === "cn" || region === "intl" ? region : undefined);
       settingsStatus.textContent = result.has_key
         ? `已保存${result.balance != null ? ` · 余额 ${result.balance.toFixed(2)}` : ""}`
         : "已清除密钥";
-      input.value = "";
+      keyInput.value = "";
     } else {
       settingsStatus.textContent = "代理已保存";
     }
@@ -1286,24 +1455,128 @@ $("settings-save").addEventListener("click", () => void (async () => {
     if (hasKey) setTimeout(() => (settingsOverlay.hidden = true), 900);
   } catch (error) {
     settingsStatus.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    settingsSave.disabled = false;
   }
 })());
 
 // ---------------- 启动 ----------------
 
+const workflowRoot = $("workflow-canvas");
+const workflowReturn = $<HTMLButtonElement>("workflow-return");
+const workbenchRoot = $("app");
+workbenchRoot.inert = true;
+
+function showWorkbench(readOnly = false): void {
+  document.body.classList.toggle("workflow-preview-only", readOnly);
+  workflowRoot.hidden = true;
+  workbenchRoot.inert = false;
+  workflowReturn.hidden = false;
+}
+
+workflowReturn.addEventListener("click", () => {
+  workflowRoot.hidden = false;
+  workflowReturn.hidden = true;
+  workbenchRoot.inert = true;
+  workflowRoot.querySelector<HTMLElement>(".workflow-stage")?.focus();
+});
+
+async function loadWorkflowProject(id: string): Promise<ProjectSnapshot> {
+  const project = await getProject(id);
+  if (!project.active_round && !project.generation) throw new Error("项目没有可预览的模型");
+  if (projectId !== id) openProject(id);
+  await renderState(project);
+  if (!loadedKey?.startsWith(`${id}:`)) throw new Error("加载 3D 模型失败");
+  return project;
+}
+
+async function previewWorkflowNode(request: PreviewRequest): Promise<void> {
+  const snap = await loadWorkflowProject(request.project);
+  const values = request.values;
+  if (request.kind === "previewCurrentMask") {
+    if (!activeRound(snap)?.mask_image) throw new Error("此分割轮次没有 Mask 图");
+    openMaskOverlay(maskUrl(snap.id), `${snap.id.slice(0, 8)}_mask.png`);
+  } else if (request.kind === "previewMask") {
+    if (!request.index) throw new Error("请连接已生成的 Mask 候选");
+    openMaskOverlay(maskCandidateUrl(snap.id, request.index), `mask_${request.index}.png`);
+  } else if (request.kind === "previewUv") {
+    const round = activeRound(snap);
+    const result = round?.revisions.find(({ name }) => name === snap.active_revision) ?? round;
+    if (!result?.uv_render) throw new Error("此模型没有 UV 预览，请先运行智能 UV 节点");
+    openMaskOverlay(uvPreviewUrl(snap.id), `${snap.id.slice(0, 8)}_uv.webp`);
+  } else if (request.kind === "previewSuper") {
+    if (!snap.super_completions?.some(({ id }) => id === request.result)) throw new Error("超级补全结果不存在");
+    superResults.value = request.result!;
+    await showSuperResult();
+  } else if (request.kind === "preview") {
+    const names = resolveParts(snap, values.parts);
+    if (values.explode !== undefined) {
+      const explode = Number(values.explode);
+      if (!Number.isFinite(explode) || explode < 0 || explode > 100) throw new Error("分离程度必须在 0–100 之间");
+      const intensity = Number(values.intensity);
+      const rotation = Number(values.rotation);
+      const exposure = Number(values.exposure);
+      if (!Number.isFinite(intensity) || intensity < 0 || intensity > 300 ||
+          !Number.isFinite(rotation) || rotation < -180 || rotation > 180 ||
+          !Number.isFinite(exposure) || exposure < 30 || exposure > 200) {
+        throw new Error("环境光强度需在 0–300%，旋转在 −180–180°，曝光在 30–200%");
+      }
+      setExplodePercent(explode);
+      setGridVisible(values.grid === "true");
+      setWireframe(values.wireframe === "true");
+      viewer.setSelection(names);
+      viewer.setIsolation(values.isolate === "true");
+      hdriEnabled.checked = values.hdri === "true";
+      hdriEnabled.dispatchEvent(new Event("change"));
+      for (const [input, value] of [[hdriIntensity, intensity], [hdriRotation, rotation], [hdriExposure, exposure]] as const) {
+        input.value = String(value);
+        input.dispatchEvent(new Event("input"));
+      }
+      renderPartCard();
+    }
+  }
+  showWorkbench(true);
+}
+
+const initialProject = new URLSearchParams(location.search).get("project");
+new WorkflowCanvas(workflowRoot, initialProject, {
+  preview: previewWorkflowNode,
+  showProject: showWorkbench,
+  openSettings,
+  async agent(project, message, showView) {
+    const round = activeRound(project);
+    if (!round) throw new Error("项目没有可用模型");
+    const parts = (round.revisions.find(({ name }) => name === project.active_revision) ?? round).parts;
+    const grouped = new Set(round.part_merges?.flatMap(({ part_names }) => part_names));
+    const context = [
+      ...parts.filter(({ name }) => !grouped.has(name)).map(({ name }) => ({ name, label: round.part_labels?.[name] ?? name })),
+      ...(round.part_merges ?? []).map(({ name, label }) => ({ name, label: label ?? name })),
+    ];
+    const action = await instructCanvas(project.id, message, context, []);
+    if (action.action === "reply") return action.message;
+    if (showView && ["select", "isolate", "show_all", "reset", "explode", "grid", "wireframe"].includes(action.action)) {
+      return showView(action);
+    }
+    await loadWorkflowProject(project.id);
+    const status = await runCanvasAction(project, action);
+    if (["select", "isolate", "show_all", "reset", "explode", "grid", "wireframe"].includes(action.action)) showWorkbench(true);
+    return status;
+  },
+});
+
 void (async () => {
   renderPhase("create");
-  await refreshSettings();
-  const existing = new URLSearchParams(location.search).get("project");
-  if (existing) {
+  void refreshSettings();
+  if (initialProject) {
     try {
-      const snap = await getProject(existing);
+      const snap = await getProject(initialProject);
+      if (projectId) return;
       // 失败且无任何分割成果的项目已无内容可恢复，重开只会显示一条过期错误
-      if (snap.status === "failed" && !snap.active_round) {
+      if ((snap.status === "failed" || snap.status === "cancelled") && !snap.active_round) {
         history.replaceState(null, "", location.pathname);
         return;
       }
-      openProject(existing);
+      openProject(initialProject);
       receiveSnapshot(snap);
     } catch {
       history.replaceState(null, "", location.pathname);

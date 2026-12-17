@@ -55,6 +55,7 @@ export interface MaskChatMessage {
   candidate?: number;
   /** role=error 时携带失败的原指令，供「重试」直接重发。 */
   retry?: string;
+  label_colors?: Record<string, string>;
 }
 
 export interface MaskChat {
@@ -63,23 +64,33 @@ export interface MaskChat {
   credits?: number;
 }
 
+export type SuperViewSource = "ai" | "model" | "direct" | "original";
+export type SuperReference = { id: string; label: string; approved: boolean };
+
 export interface ProjectSnapshot {
-  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: "ai" | "model" | "direct";
+  super_reference?: SuperReference | null;
+  super_batch_results?: string[];
+  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: SuperViewSource;
     comparison?: { iou: number }; comparison_error?: string; crop_json?: string | null }[];
   id: string;
   name: string;
-  status: "running" | "success" | "failed";
+  status: "running" | "success" | "failed" | "cancelled";
+  cancel_requested?: boolean;
   stage: string;
   progress: number;
   message: string;
   error: string | null;
   generation: Record<string, unknown> | null;
+  input_mask_path?: string | null;
+  input_mask_labels?: Record<string, string>;
   mask_chat?: MaskChat | null;
   rounds: SegmentRound[];
   active_round: string | null;
   active_revision: string | null;
   credits: number;
 }
+
+export type TripoRegion = "cn" | "intl" | "custom";
 
 export interface Settings {
   mock: boolean;
@@ -88,6 +99,8 @@ export interface Settings {
   smart_uv_ready?: boolean;
   smart_uv_staging?: boolean;
   key_masked: string | null;
+  tripo_region?: TripoRegion;
+  tripo_saved_regions?: TripoRegion[];
   balance?: number | null;
   proxy?: string | null;
   proxy_effective?: string | null;
@@ -121,7 +134,12 @@ export async function createProject(
     quality?: ModelQuality;
     faceLimit: number;
     maskImage?: File;
+    maskLabels?: Record<string, string>;
+    modelSeed?: number;
+    autoSize?: boolean;
+    geometryQuality?: "standard" | "detailed";
     generateTexture?: boolean;
+    generateOnly?: boolean;
     texturePbr?: boolean;
     textureQuality?: "standard" | "detailed";
   },
@@ -130,12 +148,17 @@ export async function createProject(
   const fd = new FormData();
   fd.append("image", image);
   if (options.maskImage) fd.append("mask_image", options.maskImage);
+  if (options.maskLabels) fd.append("mask_labels", JSON.stringify(options.maskLabels));
+  if (options.modelSeed !== undefined) fd.append("model_seed", String(options.modelSeed));
+  if (options.autoSize) fd.append("auto_size", "true");
+  if (options.geometryQuality) fd.append("geometry_quality", options.geometryQuality);
   if (name) fd.append("name", name);
   if (options.hint) fd.append("hint", options.hint);
   fd.append("granularity", options.granularity);
   fd.append("quality", options.quality ?? "high");
   fd.append("face_limit", String(options.faceLimit));
   fd.append("generate_texture", String(options.generateTexture ?? false));
+  fd.append("generate_only", String(options.generateOnly ?? false));
   fd.append("texture_pbr", String(options.texturePbr ?? true));
   fd.append("texture_quality", options.textureQuality ?? "detailed");
   const result = await request<{ project_id: string }>("/api/projects", { method: "POST", body: fd });
@@ -163,12 +186,18 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
   });
 }
 
-export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: "ai" | "model" | "direct" = "ai"): Promise<void> {
+export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: SuperViewSource = "ai", prompt = ""): Promise<void> {
   await request(`/api/projects/${project.id}/super-complete`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource }),
+    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource, prompt }),
   });
 }
+
+export const superReferenceUrl = (project: string, reference: string): string =>
+  `/api/projects/${project}/super-reference/${reference}`;
+
+export const approveSuperReference = (project: string, reference: string): Promise<{ ok: boolean }> =>
+  request(`${superReferenceUrl(project, reference)}/approve`, { method: "POST" });
 
 export interface SuperPlacement {
   offset: [number, number, number];
@@ -208,8 +237,60 @@ export async function recolorProject(projectId: string, seed?: number): Promise<
   return result.parts;
 }
 
-export const getProject = (projectId: string): Promise<ProjectSnapshot> =>
-  request(`/api/projects/${projectId}`);
+export const getProject = (projectId: string, signal?: AbortSignal): Promise<ProjectSnapshot> =>
+  request(`/api/projects/${projectId}`, { signal });
+
+export type TaskRecord = Pick<ProjectSnapshot, "id" | "stage" | "status" | "progress" | "message"> & {
+  updated: number; output: "base" | "model" | "image"; stopping: boolean; has_input: boolean;
+};
+
+export const recentProjects = (): Promise<TaskRecord[]> => request("/api/projects");
+export const cancelProject = (id: string): Promise<{ status: string }> =>
+  request(`/api/projects/${id}/cancel`, { method: "POST", keepalive: true });
+
+export async function readProjectImage(id: string, mask = false): Promise<File> {
+  const response = await fetch(`/api/projects/${id}/input-image${mask ? "?mask=true" : ""}`);
+  if (!response.ok) throw new Error("无法读取历史参考图");
+  const blob = await response.blob();
+  const ext = blob.type.split("/")[1] || "png";
+  return new File([blob], `${mask ? "mask" : "reference"}.${ext}`, { type: blob.type });
+}
+
+export const forkProject = (projectId: string): Promise<ProjectSnapshot> =>
+  request(`/api/projects/${projectId}/fork`, { method: "POST" });
+
+export type CanvasAction =
+  | { action: "reset" | "show_all" | "complete" | "smart_uv" | "apply_mask" }
+  | { action: "explode"; percent: number }
+  | { action: "grid" | "wireframe"; visible: boolean }
+  | { action: "select" | "isolate"; names: string[] }
+  | { action: "texture"; pbr: boolean; quality: "standard" | "detailed" }
+  | { action: "resegment"; granularity: "coarse" | "medium" | "fine"; hint?: string | null }
+  | { action: "generate_mask" | "reply"; message: string };
+
+export function instructCanvas(
+  projectId: string, message: string, parts: { name: string; label: string }[], selection: string[],
+): Promise<CanvasAction> {
+  return request(`/api/projects/${projectId}/canvas-agent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, parts, selection }),
+  });
+}
+
+export type WorkflowOperation =
+  | { action: "add"; id: string; kind: string; values: Record<string, string> }
+  | { action: "configure"; id: string; values: Record<string, string> }
+  | { action: "connect"; source: string; target: string };
+export type WorkflowPlan = { message: string; operations: WorkflowOperation[] };
+
+export function planWorkflow(message: string, nodes: { id: string; kind: string }[],
+  edges: { source: string; target: string }[], catalog: Record<string, unknown>): Promise<WorkflowPlan> {
+  return request("/api/workflow-agent", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, nodes, edges, catalog }),
+  });
+}
 
 export function subscribeProject(
   projectId: string,
@@ -228,6 +309,20 @@ export const maskUrl = (projectId: string): string =>
   `/api/projects/${projectId}/mask?t=${Date.now()}`;
 export const maskCandidateUrl = (projectId: string, index: number): string =>
   `/api/projects/${projectId}/mask-candidate/${index}`;
+
+export async function createImageMask(image: File, message: string): Promise<string> {
+  const body = new FormData();
+  body.append("image", image);
+  body.append("message", message);
+  const response = await request<{ project_id: string }>("/api/image-mask", { method: "POST", body });
+  return response.project_id;
+}
+
+export async function readMaskCandidate(id: string, candidate: number): Promise<File> {
+  const response = await fetch(maskCandidateUrl(id, candidate));
+  if (!response.ok) throw new Error(`读取图像 Mask 失败（HTTP ${response.status}）`);
+  return new File([await response.blob()], "generated-mask.png", { type: "image/png" });
+}
 export const texturedModelUrl = (projectId: string): string =>
   `/api/projects/${projectId}/textured-model?t=${Date.now()}`;
 export const uvPreviewUrl = (projectId: string): string =>
@@ -282,15 +377,21 @@ export async function segmentWithMask(projectId: string): Promise<void> {
   await request(`/api/projects/${projectId}/segment-with-mask`, { method: "POST" });
 }
 
+export async function segmentWithUploadedMask(projectId: string): Promise<void> {
+  await request(`/api/projects/${projectId}/segment-uploaded-mask`, { method: "POST" });
+}
+
 /** 导出并触发浏览器下载；返回可选的服务端警告文案。 */
 export async function exportAndDownload(
   projectId: string,
   form: string,
   format: string,
   partName?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const resp = await fetch(`/api/projects/${projectId}/export`, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ form, format, part_name: partName ?? null }),
   });
@@ -318,11 +419,11 @@ export async function exportAndDownload(
 
 export const getSettings = (): Promise<Settings> => request("/api/settings");
 
-export const saveApiKey = (apiKey: string): Promise<Settings & { ok: boolean }> =>
+export const saveApiKey = (apiKey: string, region?: Exclude<TripoRegion, "custom">): Promise<Settings & { ok: boolean }> =>
   request("/api/settings/api-key", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ api_key: apiKey, verify: true }),
+    body: JSON.stringify({ api_key: apiKey, verify: true, region }),
   });
 
 export const saveProxy = (proxy: string): Promise<Settings & { ok: boolean }> =>

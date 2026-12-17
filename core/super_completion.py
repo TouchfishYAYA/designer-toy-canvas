@@ -232,7 +232,8 @@ def normalize_view_mask(image: Image.Image, reference: Image.Image) -> Image.Ima
 
 def generate_part_model(workdir: Path, image: Image.Image | None, generation: dict, progress, *,
                         view_source: str = "ai", snapshot: dict | None = None,
-                        part_names: list[str] | None = None, client=None) -> dict:
+                        part_names: list[str] | None = None, client=None, cancel_check=None,
+                        original_image: Path | None = None, prompt: str = "", review_reference=None) -> dict:
     result_id = uuid4().hex
     directory = workdir / "super_completions" / result_id
     directory.mkdir(parents=True)
@@ -250,6 +251,7 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
         image.save(image_path)
         progress("super_complete", 8, "直接使用所选部件 Mask 建模")
         input_token = client.upload_file(image_path)
+        progress("super_complete", 8, "正在提交独立模型任务")
         options = {"face_limit": generation["face_limit"]} if generation.get("face_limit") else {}
         task_id = client.image_to_model(
             input_token, model=generation.get("gen_model") or HIGH_POLY_MODEL,
@@ -257,7 +259,7 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
         )
         task = client.wait(task_id, lambda task: progress(
             "super_complete", 8 + int(float(task.get("progress") or 0) * 0.87), "按原始 Mask 直接生成模型",
-        ))
+        ), cancel_check)
         credits += float(task.get("credits_consumed") or 0)
         url = (task.get("output") or {}).get("model_url")
         if not url:
@@ -279,17 +281,44 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
         except Exception as exc:
             result["comparison_error"] = f"模型已生成，轮廓对比失败：{exc}"
         return result
-    if view_source == "ai":
+    if view_source in {"ai", "original"}:
         if image is None:
             raise ValueError("AI 多视图需要所选部件的 Mask")
         reference_path = directory / "reference.png"
         image.save(reference_path)
-        progress("super_complete", 5, "AI 正在推测生成多视图 Mask")
+        if view_source == "original":
+            if original_image is None or review_reference is None:
+                raise ValueError("原图补全需要原始参考图和确认步骤")
+            progress("super_complete", 5, "正在上传原图与部件 Mask")
+            references = [client.upload_file(original_image), client.upload_file(reference_path)]
+            progress("super_complete", 10, "按提示词补全部件参考图")
+            instruction = (
+                "image[1] 是原始彩色参考图，image[2] 是仅显示目标区域的分割 Mask，"
+                "请用 Mask 确认目标位置，保留原始参考图的颜色与造型。"
+                "只输出这个独立部件，居中、白底、轮廓完整，无其他物件和文字。"
+                f"具体要求：{prompt}"
+            )
+            reference_task = client.image_to_image(references, instruction, size="2K")
+            edited = client.wait(reference_task, lambda task: progress(
+                "super_complete", 10 + int(float(task.get("progress") or 0) * 0.15), "按原图与提示词补全部件参考图",
+            ), cancel_check)
+            url = client.image_output_url(edited)
+            if not url:
+                raise ValueError("图像补全没有返回参考图")
+            credits += float(edited.get("credits_consumed") or 0)
+            reference_path = directory / "reference-edited.png"
+            client.download(url, reference_path)
+            with Image.open(reference_path) as reference:
+                reference.verify()
+        progress("super_complete", 25 if view_source == "original" else 5, "正在生成正面、左侧、背面和右侧视图")
         reference_token = client.upload_file(reference_path)
+        view_start = 25 if view_source == "original" else 5
+        progress("super_complete", view_start, "正在提交多视图任务")
         view_task_id = client.image_to_multiview(reference_token)
         view_task = client.wait(view_task_id, lambda task: progress(
-            "super_complete", 5 + int(float(task.get("progress") or 0) * 0.35), "AI 正在生成正面、左侧、背面和右侧视图",
-        ))
+            "super_complete", view_start + int(float(task.get("progress") or 0) * (40 - view_start) / 100),
+            "AI 正在生成正面、左侧、背面和右侧视图",
+        ), cancel_check)
         credits += float(view_task.get("credits_consumed") or 0)
         urls = (view_task.get("output") or {}).get("generate_multiview_image") or {}
         if not all(urls.get(f"{view}_view_url") for view in VIEW_NAMES):
@@ -299,7 +328,7 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
             raw = directory / f"{view}_raw.png"
             client.download(urls[f"{view}_view_url"], raw)
             with Image.open(raw) as generated:
-                views[view] = normalize_view_mask(generated, image)
+                views[view] = generated.convert("RGB") if view_source == "original" else normalize_view_mask(generated, image)
     elif view_source == "model":
         progress("super_complete", 5, "正在从当前模型渲染四个角度的 Mask")
         views = render_part_views(snapshot, part_names)
@@ -309,6 +338,7 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
     inputs = []
     preview = Image.new("RGB", (1024, 1024), "white")
     for i, view in enumerate(VIEW_NAMES):
+        progress("super_complete", 40 + i, "正在上传多视图")
         path = directory / f"{view}.png"
         views[view].save(path)
         paths[view] = str(path)
@@ -316,7 +346,9 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
         tile = ImageOps.contain(views[view], (512, 512))
         preview.paste(tile, ((i % 2) * 512 + (512 - tile.width) // 2, (i // 2) * 512 + (512 - tile.height) // 2))
     preview.save(image_path)
-    progress("super_complete", 45, "使用四张多视图 Mask 生成模型")
+    if view_source == "original":
+        review_reference(result_id)
+    progress("super_complete", 45, "使用四张多视图生成模型")
     options = {"face_limit": generation["face_limit"]} if generation.get("face_limit") else {}
     task_id = client.multiview_to_model(
         inputs, model=generation.get("gen_model") or HIGH_POLY_MODEL,
@@ -324,7 +356,7 @@ def generate_part_model(workdir: Path, image: Image.Image | None, generation: di
     )
     task = client.wait(task_id, lambda task: progress(
         "super_complete", 45 + int(float(task.get("progress") or 0) * 0.5), "按多视图 Mask 生成独立模型",
-    ))
+    ), cancel_check)
     url = (task.get("output") or {}).get("model_url")
     if not url:
         raise ValueError("超级补全任务成功但没有返回模型 URL")

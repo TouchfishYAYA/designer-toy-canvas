@@ -197,7 +197,7 @@ class SuperCompletionTests(unittest.TestCase):
                 self.assertFalse(options["pbr"])
                 return "new-task"
 
-            def wait(inner, task_id, callback):
+            def wait(inner, task_id, callback, cancel_check=None):
                 callback({"progress": 100})
                 if task_id == "view-task":
                     return {"output": {"generate_multiview_image": {f"{v}_view_url": f"fake-{v}" for v in VIEW_NAMES}}, "credits_consumed": 3}

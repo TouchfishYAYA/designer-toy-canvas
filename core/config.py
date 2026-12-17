@@ -4,7 +4,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from threading import RLock
 
 from dotenv import load_dotenv
 
@@ -14,6 +16,10 @@ load_dotenv(ROOT / ".env")
 TRIPO_API_KEY: str = os.getenv("TRIPO_API_KEY", "").strip()
 TRIPO_BASE_URL: str = os.getenv("TRIPO_BASE_URL", "https://openapi.tripo3d.ai/v3").rstrip("/")
 TRIPO_MOCK: bool = os.getenv("TRIPO_MOCK", "0").strip() == "1"
+TRIPO_REGIONS = {"cn": "https://openapi.tripo3d.com/v3", "intl": "https://openapi.tripo3d.ai/v3"}
+_REGION_KEY_NAMES = {"cn": "TRIPO_CN_API_KEY", "intl": "TRIPO_INTL_API_KEY"}
+_region_keys = {region: os.getenv(name, "").strip() for region, name in _REGION_KEY_NAMES.items()}
+_settings_lock = RLock()
 # 显式代理（如 http://127.0.0.1:7890）。优先级：TRIPO_PROXY > 环境变量 > 注册表系统代理 > 直连
 TRIPO_PROXY: str = os.getenv("TRIPO_PROXY", "").strip()
 
@@ -135,19 +141,57 @@ def _persist_env(updates: dict[str, str]) -> None:
         if key in remaining:
             lines[i] = f"{key}={remaining.pop(key)}"
     lines.extend(f"{k}={v}" for k, v in remaining.items())
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ROOT, delete=False) as temp:
+            temp_path = Path(temp.name)
+            temp.write("\n".join(lines) + "\n")
+        temp_path.replace(env_path)
+    finally:
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
 
 
-def set_api_key(api_key: str) -> None:
+def tripo_region() -> str:
+    return next((region for region, url in TRIPO_REGIONS.items() if TRIPO_BASE_URL == url), "custom")
+
+
+def tripo_credentials() -> tuple[str, str]:
+    with _settings_lock:
+        return TRIPO_BASE_URL, TRIPO_API_KEY
+
+
+def tripo_region_key(region: str) -> str:
+    with _settings_lock:
+        return TRIPO_API_KEY if region == tripo_region() else _region_keys.get(region, "")
+
+
+def set_api_key(api_key: str, region: str | None = None) -> None:
     """运行时更新 Tripo 密钥并持久化到 .env，后续新任务立即生效。空串清除密钥。"""
-    global TRIPO_API_KEY, TRIPO_MOCK
-    TRIPO_API_KEY = api_key.strip()
-    TRIPO_MOCK = False  # 密钥设置入口只服务真实 API；mock 仅供 smoke_test 内部强制启用
-    _persist_env({"TRIPO_API_KEY": TRIPO_API_KEY, "TRIPO_MOCK": "0"})
+    global TRIPO_API_KEY, TRIPO_BASE_URL, TRIPO_MOCK
+    with _settings_lock:
+        current = tripo_region()
+        target = region or current
+        key = api_key.strip()
+        updates = {"TRIPO_API_KEY": key, "TRIPO_MOCK": "0"}
+        saved_keys = _region_keys.copy()
+        if current in _REGION_KEY_NAMES:
+            saved_keys[current] = TRIPO_API_KEY
+            updates[_REGION_KEY_NAMES[current]] = TRIPO_API_KEY
+        if target in _REGION_KEY_NAMES:
+            saved_keys[target] = key
+            updates[_REGION_KEY_NAMES[target]] = key
+        target_url = TRIPO_REGIONS[target] if region else TRIPO_BASE_URL
+        if region:
+            updates["TRIPO_BASE_URL"] = target_url
+        _persist_env(updates)
+        _region_keys.update(saved_keys)
+        TRIPO_API_KEY, TRIPO_BASE_URL, TRIPO_MOCK = key, target_url, False
 
 
 def set_proxy(proxy: str) -> None:
     """运行时更新 TRIPO_PROXY 并持久化到 .env，后续新任务立即生效。空串清除。"""
     global TRIPO_PROXY
-    TRIPO_PROXY = proxy.strip()
-    _persist_env({"TRIPO_PROXY": TRIPO_PROXY})
+    with _settings_lock:
+        _persist_env({"TRIPO_PROXY": proxy.strip()})
+        TRIPO_PROXY = proxy.strip()

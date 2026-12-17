@@ -17,6 +17,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["TRIPO_MOCK"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -104,6 +105,63 @@ def main() -> None:
         assert snap["status"] == "success", snap.get("error")
         assert snap["input_mode"] == "reference_mask"
         assert snap["rounds"][0]["seg_type"] == "mask"
+
+        agent_url = f"/api/projects/{project_id}/canvas-agent"
+        canvas = {"parts": [{"name": "head", "label": "头部"}], "selection": ["head"]}
+        for message, action in [
+            ("展开到 60%", {"action": "explode", "percent": 60}),
+            ("隔离当前部件", {"action": "isolate", "names": ["head"]}),
+            ("补全模型", {"action": "complete"}),
+        ]:
+            response = web.post(agent_url, json={**canvas, "message": message})
+            assert response.status_code == 200, response.text
+            assert response.json() == action, response.text
+        assert web.post(agent_url, json={**canvas, "message": " "}).status_code == 422
+        with patch.object(config, "TRIPO_MOCK", False), patch.object(smart_app.canvas_agent.llm, "ready", return_value=True):
+            planner = smart_app.canvas_agent.llm
+            with patch.object(planner, "chat_completion", return_value='{"action":"isolate","names":["head"]}'):
+                response = web.post(agent_url, json={**canvas, "message": "只让我看头部"})
+                assert response.json() == {"action": "isolate", "names": ["head"]}, response.text
+            with patch.object(planner, "chat_completion", return_value='{"action":"explode","percent":101}'):
+                response = web.post(agent_url, json={**canvas, "message": "把模型展开"})
+                assert response.status_code == 502, response.text
+        assert web.get(f"/api/projects/{project_id}").json() == snap
+
+        def settle(id: str) -> dict:
+            deadline = time.monotonic() + 10
+            while True:
+                state = web.get(f"/api/projects/{id}").json()
+                if state["status"] != "running":
+                    assert state["status"] == "success", state.get("error")
+                    return state
+                assert time.monotonic() < deadline, "工作流节点等待超时"
+                time.sleep(0.05)
+
+        files = {
+            "image": ("reference.png", fake_image.read_bytes(), "image/png"),
+            "mask_image": ("parts.png", uploaded_mask.read_bytes(), "image/png"),
+        }
+        response = web.post("/api/projects", files=files, data={"generate_only": "true"})
+        assert response.status_code == 202, response.text
+        parent = settle(response.json()["project_id"])
+        assert parent["stage"] == "generated" and parent["active_round"] is None
+        assert web.get(f"/api/projects/{parent['id']}/model").status_code == 200
+        branches = []
+        for route in ("resegment", "segment-uploaded-mask"):
+            response = web.post(f"/api/projects/{parent['id']}/fork")
+            assert response.status_code == 201, response.text
+            branch = response.json()
+            assert branch["id"] != parent["id"]
+            assert Path(branch["generation"]["generated_glb"]).parent.name == branch["id"]
+            response = web.post(f"/api/projects/{branch['id']}/{route}", json={"granularity": "fine"})
+            assert response.status_code == 202, response.text
+            branches.append(settle(branch["id"]))
+        assert [branch["rounds"][0]["seg_type"] for branch in branches] == ["model", "mask"]
+        assert web.get(f"/api/projects/{parent['id']}").json() == parent
+        branch_id = branches[0]["id"]
+        assert web.post(f"/api/projects/{branch_id}/complete").status_code == 202
+        assert settle(branch_id)["active_revision"] is not None
+        assert web.get(f"/api/projects/{branches[1]['id']}").json()["active_revision"] is None
 
     # 1) 首轮先显式生成 H 系列高模，再以 seg_type=model 分割。
     round_a = run_smart_segment_round(
