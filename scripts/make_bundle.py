@@ -4,7 +4,7 @@
 只需要 Python 3.10+，不需要 Node.js、不需要编译。
 
 不打进包里：.env（本机密钥）、node_modules、jobs（运行时产物）、__pycache__。
-密钥在目标机器上从界面左上角徽标填入即可。
+密钥在目标浏览器的「连接设置」中输入。
 
     python scripts/make_bundle.py            # 产出 build/segmant-<日期>.zip
     python scripts/make_bundle.py -o out.zip
@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TREES = ["backend", "core", "scripts", "frontend", "docs", "tutorial"]
 FILES = [
     "requirements.txt",
+    "requirements-pose.txt",
     ".env.example",
     "README.md",
     "start.sh",
@@ -43,7 +44,7 @@ DATA_MODE = 0o644 << 16
 
 def _wanted(path: Path) -> bool:
     rel = path.relative_to(ROOT)
-    if path.name in SKIP_FILES or path.suffix == ".pyc":
+    if path.name in SKIP_FILES or path.suffix in {".pyc", ".pt"}:
         return False
     return not (SKIP_DIRS & set(rel.parts))
 

@@ -5,15 +5,17 @@
 ```text
 core/
   config.py           环境配置
-  tripo_client.py     Tripo REST、轮询、下载、代理与域名回退
-  llm.py              OpenAI 官方视觉对话与部件标签
+  tripo_client.py     Tripo REST、轮询、下载、代理与按站点鉴权
+  llm.py              Tripo 兼容对话、视觉分析与部件标签
   pipeline_smart.py   生成、分割、补全、贴图及 manifest
   mesh_ops.py         部件解析、顶点色、替换和三维分离偏移
   exporters.py        GLB、OBJ、FBX 和 ZIP
 backend/smart_app/
   main.py             FastAPI 编排、SSE 和文件响应
+  tripo_session.py    请求与后台任务的凭据隔离
   jobstore.py         本地项目快照
 frontend/
+  src/tripoSession.ts 内存凭据与可选的标签页会话存储
   src/main.ts         产品状态与交互
   src/api.ts          本地后端客户端
   src/Viewer.ts       Three.js 预览
@@ -34,7 +36,7 @@ FastAPI
   ↕ synchronous core calls in worker threads
 Pipeline
   ↔ Tripo v3
-  ↔ OpenAI 官方 API
+  ↔ Tripo v3/openai/chat/completions
   ↔ local GLB/JSON files
 ```
 

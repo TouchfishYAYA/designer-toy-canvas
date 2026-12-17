@@ -1,0 +1,78 @@
+@import "../src/workflowUpload.css";
+
+:root {
+  color-scheme: dark;
+  --workflow-text: #e4eee7;
+  --workflow-muted: #a7b7aa;
+  --workflow-line: #35433a;
+  --workflow-accent: #c4e9aa;
+  font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  color: var(--workflow-text);
+  background: #1b2320;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, figure { margin: 0; }
+#studio { display: grid; grid-template-columns: 234px minmax(0, 1fr) 248px; height: 100dvh; }
+aside { overflow: auto; min-width: 0; }
+section { padding: 15px; border-bottom: 1px solid var(--workflow-line); }
+section:last-child { border-bottom: none; }
+h2 { margin: 0 0 10px; font-size: 14px; }
+p, figcaption, summary, label { color: var(--workflow-muted); font-size: 12px; margin: 8px 0 0; }
+p:empty { display: none; }
+summary { cursor: pointer; }
+button, select {
+  width: 100%; min-width: 0; font: inherit; color: inherit; background: #25302b;
+  border: 1px solid var(--workflow-line); border-radius: 8px; padding: 7px; cursor: pointer;
+}
+select { background: #151b18; }
+button:hover:not(:disabled), button.dragging, select:hover { border-color: #97b587; }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--workflow-accent); outline-offset: 2px; }
+button:disabled { opacity: .46; cursor: default; }
+button.accent, button[aria-pressed=true] {
+  background: var(--workflow-accent); color: #182419; border-color: transparent; font-weight: 650;
+}
+.row, .model-row { display: flex; align-items: center; gap: 7px; }
+.row + .row, p + .row, select + .row, button.accent, figure, #import, img + .row { margin-top: 9px; }
+.model-row { justify-content: space-between; }
+#model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workflow-muted); }
+#default { flex: none; width: auto; padding: 3px 6px; font-size: 11px; }
+#photo .workflow-upload { margin-bottom: 8px; }
+#photo .workflow-upload-pick { height: 126px; font-size: 12px; }
+#photo .workflow-upload-pick:disabled { opacity: 1; }
+#photo .workflow-upload-clear:disabled { display: none; }
+#photo .workflow-upload-clear { width: 26px; padding: 0; }
+#profile { margin-top: 5px; }
+#crop { margin: 0 0 8px; }
+#cropped { width: 100%; margin-top: 8px; }
+#margins label { display: flex; margin: 0; gap: 6px; }
+input[type=range] { accent-color: var(--workflow-accent); flex: 1; min-width: 0; }
+figure img { width: 100%; max-height: 180px; display: block; object-fit: contain; background: #101513; border-radius: 8px; }
+#last img { max-height: 100px; background: black; }
+#last { margin-bottom: 9px; }
+.viewport { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; background: #111714; border-inline: 1px solid var(--workflow-line); }
+nav { display: flex; flex-wrap: wrap; gap: 5px; justify-content: center; padding: 12px 4px; }
+nav button { width: auto; min-width: 34px; padding: 5px 9px; font-size: 12px; }
+.stage { position: relative; display: grid; place-items: center; container-type: size; }
+#canvas { display: block; height: min(100cqh, 150cqw); width: min(100cqw, 66.6667cqh); border-radius: 6px; touch-action: none; outline: 1px solid #34423a; }
+#axis-hint { position: absolute; top: 8px; background: #111b16d9; border-radius: 12px; color: #c4e9aa; font-size: 11px; padding: 4px 10px; pointer-events: none; }
+.feedback { text-align: center; padding: 10px 12px; max-height: 95px; overflow: auto; }
+.feedback p { margin: 0; overflow-wrap: anywhere; }
+#notes, #pins { color: #f0ce9a; }
+#status.error { color: #f3a597; }
+@media (max-width: 920px) and (min-width: 731px) {
+  #studio { grid-template-columns: 190px minmax(0,1fr) 195px; }
+  section { padding: 10px; }
+  button { font-size: 12px; padding-inline: 4px; }
+}
+@media (max-width: 730px) {
+  #studio { grid-template-columns: 1fr 1fr; height: auto; }
+  .viewport { grid-row: 1; grid-column: 1/-1; height: 64dvh; }
+  section { padding: 10px; }
+  button { font-size: 12px; padding-inline: 3px; }
+  .sources { border-right: 1px solid var(--workflow-line); }
+}
+@media (max-width: 375px) {
+  #studio { grid-template-columns: 1fr; }
+  .tools { grid-row: 2; }
+}

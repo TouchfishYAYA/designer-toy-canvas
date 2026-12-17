@@ -834,15 +834,36 @@ input:focus, select:focus { border-color: var(--accent); }
 /* ---------- 设置 ---------- */
 
 #settings-overlay {
-  position: fixed;
-  z-index: 120;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(13, 13, 7, 0.72);
-  backdrop-filter: blur(8px);
+  --panel-solid: #1b2320;
+  --text: #e4eee7;
+  --muted: #a7b7aa;
+  --green: #c4e9aa;
+  --accent: #c4e9aa;
+  --accent-deep: #192218;
+  --border: #35433a;
+  --border-strong: #52665a;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--panel-solid);
+  box-shadow: 0 24px 90px rgba(0, 0, 0, .45);
 }
+#settings-overlay::backdrop { background: rgba(8, 14, 11, .72); backdrop-filter: blur(6px); }
+#settings-overlay .settings-heading { justify-content: space-between; font-size: 12px; color: var(--muted); }
+#settings-overlay .settings-heading h2 { text-transform: none; font-size: 17px; letter-spacing: .02em; color: var(--text); }
+#settings-overlay .settings-heading a { color: var(--accent); text-decoration: none; }
+#settings-overlay .settings-heading a:hover { text-decoration: underline; }
+#settings-overlay .settings-card::before { display: none; }
+#settings-overlay .settings-card { width: min(435px, calc(100vw - 40px)); gap: 12px; }
+#settings-overlay input[type="password"], #settings-overlay select { background: #141a18; min-height: 39px; }
+#settings-overlay :is(button,select,input) { border-radius: 8px; }
+#settings-overlay .settings-card .buttons { flex-wrap: wrap; }
+#settings-clear { margin-right: auto; color: var(--muted); }
+#settings-clear:hover { color: #f3ab96; }
+#settings-status:empty { display: none; }
+#connection-state.ok, #settings-status { color: var(--accent); }
+#settings-status.error { color: #f3ab96; }
 .settings-card {
   position: relative;
   display: flex;

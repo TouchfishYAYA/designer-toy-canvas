@@ -1,4 +1,4 @@
-"""OpenAI 官方视觉对话：把多轮拆分要求整理为英文部件标签。
+"""Tripo 视觉对话：把多轮拆分要求整理为英文部件标签。
 
 这只是对话调 Mask 的第一段；第二段由 Tripo banana_pro image-to-image
 根据参考图和标签生成纯色色块分割图。
@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import base64
+import json
 import mimetypes
+from io import BytesIO
 from pathlib import Path
 
 import httpx
+from PIL import Image, ImageOps
 
 from . import config
 from .errors import TripoError
@@ -37,7 +40,7 @@ Rules:
 
 
 def ready() -> bool:
-    return bool(config.OPENAI_API_KEY)
+    return bool(config.tripo_session().key)
 
 
 def _clean_labels(raw: str) -> str:
@@ -83,6 +86,31 @@ def _user_text(
     return "\n".join(sections)
 
 
+# Tripo limits the full JSON body (including base64) to 4 MiB.
+# Mask editing and pose analysis both send up to two images in one request.
+MAX_CHAT_BODY = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 1_400_000
+
+
+def _chat_copy(data: bytes) -> bytes:
+    with Image.open(BytesIO(data)) as source:
+        if source.width * source.height > 36_000_000:
+            raise TripoError("视觉分析图片超过 3600 万像素")
+        source.draft("RGB", (2048, 2048))
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        rgba = image.convert("RGBA")
+        white = Image.new("RGB", rgba.size, "white")
+        white.paste(rgba, mask=rgba.getchannel("A"))
+    for size, quality in ((2048, 90), (1600, 85), (1280, 80), (896, 75)):
+        white.thumbnail((size, size), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        white.save(output, "JPEG", quality=quality)
+        if output.tell() <= MAX_IMAGE_BYTES:
+            return output.getvalue()
+    raise TripoError("无法压缩视觉分析图片，请换一张较小的图片")
+
+
 def _image_content(image: str | Path | bytes) -> dict:
     if isinstance(image, bytes):
         mime, data = "image/png", image
@@ -90,6 +118,8 @@ def _image_content(image: str | Path | bytes) -> dict:
         path = Path(image)
         mime = mimetypes.guess_type(path.name)[0] or "image/png"
         data = path.read_bytes()
+    if len(data) > MAX_IMAGE_BYTES:
+        mime, data = "image/jpeg", _chat_copy(data)
     encoded = base64.b64encode(data).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"}}
 
@@ -103,12 +133,7 @@ def generate_segment_labels(
     edited_mask_context: str | None = None,
     edited_mask: Path | bytes | None = None,
 ) -> str:
-    """调用 api.openai.com 的视觉 Chat Completions，返回逗号分隔标签。"""
-    if not ready():
-        raise TripoError(
-            "未配置 OPENAI_API_KEY",
-            suggestion="在 .env 中设置 OpenAI 官方 API Key",
-        )
+    """通过当前站点的 Tripo 视觉对话接口生成标签。"""
     content = [
         {
             "type": "text",
@@ -121,44 +146,54 @@ def generate_segment_labels(
     if edited_mask is not None:
         content.append(_image_content(edited_mask))
     payload = {
-        "model": config.OPENAI_MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": content},
         ],
-        # GPT-5.x 的推理 token 也计入上限；太小会导致最终 content 为空。
         "max_completion_tokens": 4000,
     }
     labels = _clean_labels(chat_completion(payload) or "")
     if not labels:
-        raise TripoError("OpenAI 返回了空的标签列表")
+        raise TripoError("Tripo 返回了空的标签列表")
     return labels
 
 
-def chat_completion(payload: dict) -> str | None:
-    """使用项目配置调用 Chat Completions，返回助手文本。"""
+def chat_completion(payload: dict) -> str:
+    """Workflow, canvas, Mask and pose analysis share the same verified Tripo site."""
+    session = config.tripo_session()
+    if not session.key or config.TRIPO_MOCK:
+        raise TripoError("请在「连接设置」中验证 Tripo API Key，并关闭演示模式")
+    body = json.dumps({**payload, "model": config.TRIPO_CHAT_MODEL},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body) > MAX_CHAT_BODY:
+        raise TripoError("Tripo 对话请求超过 4 MiB，请缩小图片或精简描述")
     try:
         response = httpx.post(
-            f"{config.OPENAI_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {config.OPENAI_API_KEY}"},
-            json=payload,
-            timeout=httpx.Timeout(180.0, connect=30.0),
+            f"{session.base_url}/openai/chat/completions",
+            headers={"Authorization": f"Bearer {session.key}", "Content-Type": "application/json"},
+            content=body,
+            timeout=httpx.Timeout(75.0, connect=15.0),
             proxy=config.resolve_proxy(),
-            follow_redirects=True,
+            follow_redirects=False,
         )
-    except httpx.HTTPError as exc:
-        raise TripoError(
-            f"OpenAI 请求失败: {exc}",
-            suggestion="检查网络、代理与 OPENAI_BASE_URL",
-        ) from exc
+    except httpx.HTTPError:
+        raise TripoError("Tripo 对话连接失败，请检查服务端网络和代理") from None
+    # Never persist the provider's raw error body in chat history or task files.
     if response.status_code != 200:
-        raise TripoError(
-            f"OpenAI HTTP {response.status_code}: {response.text[:300]}"
-        )
+        explanation = {
+            400: "请检查输入内容和模型是否支持图片或 JSON",
+            401: "请在连接设置重新验证所选站点的密钥",
+            402: "请检查账户积分",
+            403: "请检查账号的对话接口权限",
+            404: "请检查站点是否支持配置的对话模型",
+            429: "请求过于频繁，请稍后重试",
+            504: "对话超时，请精简指令后重试",
+        }.get(response.status_code, "请稍后重试")
+        raise TripoError(f"Tripo 对话 HTTP {response.status_code}，{explanation}")
     try:
         raw = response.json()["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise TripoError(f"OpenAI 响应格式异常: {response.text[:300]}") from exc
-    if raw is not None and not isinstance(raw, str):
-        raise TripoError("OpenAI 助手文本格式异常")
-    return raw
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise TripoError("Tripo 对话响应格式异常") from None
+    if not isinstance(raw, str) or not raw.strip():
+        raise TripoError("Tripo 未返回对话文本，请精简指令后重试")
+    return session.redact(raw)

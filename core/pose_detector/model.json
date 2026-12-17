@@ -1,0 +1,39 @@
+{
+  "sha256": "e3418bd9c32c5b1aa1756f25844881f4ca7417918688b1ca1b2e5c027dbf004b",
+  "keypointShape": [
+    22,
+    2
+  ],
+  "jointOrder": [
+    "Hips",
+    "Spine",
+    "Spine1",
+    "Spine2",
+    "Neck",
+    "Head",
+    "LeftShoulder",
+    "LeftArm",
+    "LeftForeArm",
+    "LeftHand",
+    "LeftUpLeg",
+    "LeftLeg",
+    "LeftFoot",
+    "LeftToeBase",
+    "RightShoulder",
+    "RightArm",
+    "RightForeArm",
+    "RightHand",
+    "RightUpLeg",
+    "RightLeg",
+    "RightFoot",
+    "RightToeBase"
+  ],
+  "human": {
+    "file": "yolo26s-pose.pt",
+    "sha256": "a083adb42303728ae14c4bd6bd56d80da46f82fb2564dbd6f31dcc92ea321646",
+    "keypointShape": [
+      17,
+      3
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+services:
+  workbench:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-8000}:8000"
+    environment:
+      WORKBENCH_ENV_FILE: /app/config/.env
+      JOBS_DIR: /app/jobs
+      POSE_WEIGHTS_DIR: /app/pose-weights
+    volumes:
+      - ./.docker-config:/app/config:ro
+      - ./jobs:/app/jobs
+      - ${POSE_WEIGHTS_DIR:-./.pose-weights}:/app/pose-weights:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

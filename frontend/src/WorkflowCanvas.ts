@@ -1,25 +1,33 @@
 import "./workflow.css";
 import {
-  approveSuperReference, cancelProject, getProject, planWorkflow, readProjectImage, recentProjects, superReferenceUrl,
+  approveSuperReference, cancelProject, getProject, modelUrl, planWorkflow, readProjectImage, recentProjects, superReferenceUrl,
   type SuperReference, type TaskRecord, type WorkflowPlan,
 } from "./api";
 import { NodePreview } from "./NodePreview";
-import { deleteImage, loadImage, saveImage } from "./workflowImages";
+import { createImageField } from "./WorkflowImageField";
+import { openPoseDialog } from "./PoseDialog";
+import { rigField, runPoseCard } from "./workflowPose";
+import { connectEdge, pendingBranch, poseConnections, poseLayout, slotOf, upstreamIds, type Edge } from "./workflowGraph";
+import { removeDraft } from "../pose/drafts";
+import { deleteImage, loadImage, saveImage, type LocalOutput } from "./workflowImages";
 import {
-  acceptsInput, definitions, executeNode, partOptions, resolveParts, resumeTask, PORT_LABELS,
+  inputSlots, definitions, type ProjectOutput, executeNode, partOptions, resolveParts, resumeTask, PORT_LABELS,
   type NodeKind, type NodeOutput, type NodeValues, type WorkflowHost,
 } from "./workflowNodes";
 
 type WorkflowNode = { id: string; kind: NodeKind; x: number; y: number; values: NodeValues };
-type Edge = { source: string; target: string };
 type Run = { controller: AbortController; locked: Set<string>; current?: string; queue: Set<string>; workflow: boolean };
-type Graph = { nodes: WorkflowNode[]; edges: Edge[]; pending?: Record<string, string>; images?: Record<string, string>; results?: Record<string, Exclude<NodeOutput, { port: "image" }>> };
+type Graph = { namedPorts?: boolean; nodes: WorkflowNode[]; edges: Edge[]; pending?: Record<string, string>; images?: Record<string, string>; results?: Record<string, ProjectOutput> };
 type NodeState = { phase: "running" | "success" | "failed" | "cancelled"; message: string };
 const STORAGE_KEY = "separate-model.workflow.v2";
 const WIDTH = 2400;
 const HEIGHT = 1400;
 const NODE_WIDTH = 208;
 const PORT_Y = 66;
+const SLOT_GAP = 28;
+function titleOf(node: WorkflowNode) {
+  return node.kind === "photo" && node.values.role !== "通用图片" ? node.values.role : definitions[node.kind].title;
+}
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, label?: string): HTMLElementTagNameMap[K] {
   const result = document.createElement(tag);
@@ -33,6 +41,14 @@ function button(label: string, action: () => void, className = "workflow-button"
   result.type = "button";
   result.addEventListener("click", action);
   return result;
+}
+
+function downloadLocal(file: File) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 
 function newNode(kind: NodeKind, x: number, y: number, values: NodeValues = {}): WorkflowNode {
@@ -117,8 +133,15 @@ export class WorkflowCanvas {
     this.menu.setAttribute("role", "group");
     this.menu.setAttribute("aria-label", "卡片操作");
     root.replaceChildren(toolbar, body, this.status, this.preview.dialog, this.menu);
+    // A file dropped just outside an upload box must not navigate away from the canvas.
+    for (const type of ["dragover", "drop"] as const) {
+      root.addEventListener(type, event => {
+        if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+      });
+    }
     this.preview.dialog.addEventListener("close", () => {
       this.inspectorHome.append(this.inspector);
+      this.renderInspector();
       this.layer.querySelector<HTMLButtonElement>(`[data-id="${CSS.escape(this.selected ?? "")}"] .workflow-node-title`)?.focus();
     });
     this.renderPalette();
@@ -153,7 +176,7 @@ export class WorkflowCanvas {
     const form = element("form", "workflow-agent-form");
     const prompt = element("textarea", "");
     prompt.setAttribute("aria-label", "工作流指令");
-    prompt.placeholder = "例如：用已有项目接一个智能 UV 和 UV 预览分支";
+    prompt.placeholder = "例如「搭建姿态建模工作流」或「用已有项目接一个智能 UV 和 UV 预览分支」";
     prompt.required = true;
     prompt.maxLength = 1500;
     const result = element("p", "", "");
@@ -165,7 +188,8 @@ export class WorkflowCanvas {
       if (!proposed) return;
       try {
         if (version !== graphVersion()) throw new Error("画布已更新，请重新生成方案。");
-        this.applyAgentPlan(proposed);
+        if (proposed === "pose") this.addPoseFlow();
+        else this.applyAgentPlan(proposed);
         dialog.close();
       } catch (error) { result.textContent = error instanceof Error ? error.message : String(error); }
     }, "workflow-button workflow-primary");
@@ -175,9 +199,13 @@ export class WorkflowCanvas {
     actions.append(ask, apply, close);
     form.append(prompt, result, operations, actions);
     dialog.append(title, form);
-    let proposed: WorkflowPlan | undefined;
+    let proposed: WorkflowPlan | "pose" | undefined;
     let version = "";
     const graphVersion = () => JSON.stringify([this.graph.nodes, this.graph.edges]);
+    prompt.addEventListener("input", () => {
+      proposed = undefined;
+      apply.hidden = true;
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (ask.disabled || !prompt.value.trim()) return;
@@ -186,12 +214,24 @@ export class WorkflowCanvas {
       proposed = undefined;
       operations.replaceChildren();
       result.textContent = "正在读取节点和连线，生成方案…";
-      const catalog = Object.fromEntries(Object.entries(definitions).map(([id, def]) => [id, {
-        title: def.title, input: def.input, additional_inputs: def.additionalInputs, output: def.output,
+      const catalog = Object.fromEntries(Object.entries(definitions).filter(([id]) => id !== "poseLegacy").map(([id, def]) => [id, {
+        title: def.title, input: def.input, slots: def.slots, additional_inputs: def.additionalInputs, output: def.output,
         fields: Object.fromEntries((def.fields ?? []).filter(field => field.type !== "file").map(field => [field.key, field.options ?? null])),
       }]));
       version = graphVersion();
       try {
+        if (["搭建姿态建模工作流", "添加姿态流程"].includes(prompt.value.trim())) {
+          proposed = "pose";
+          result.textContent = "在画布空白处添加 9 张卡片和连线。应用后由你手动运行。";
+          operations.append(
+            element("li", "", "动作图 + 绑骨模型 → 图片摆姿态 → 模型操作台"),
+            element("li", "", "确认的姿态图 + 外观图 → 生成前视图"),
+            element("li", "", "前视图 + 同一张外观图 → 生成后视图"),
+            element("li", "", "前视图 + 后视图 → Tripo 多视图建模 → 基模预览"),
+          );
+          apply.hidden = false;
+          return;
+        }
         const plan = await planWorkflow(prompt.value.trim(), this.graph.nodes.map(({ id, kind }) => ({ id, kind })), this.graph.edges, catalog);
         if (!dialog.open) return;
         proposed = plan;
@@ -199,7 +239,7 @@ export class WorkflowCanvas {
         const names = new Map(this.graph.nodes.map(({ id, kind }) => [id, definitions[kind].title]));
         for (const op of plan.operations) {
           if (op.action === "add") names.set(op.id, definitions[op.kind as NodeKind]?.title ?? op.kind);
-          const summary = op.action === "connect" ? `连接 ${names.get(op.source) ?? op.source} → ${names.get(op.target) ?? op.target}` :
+          const summary = op.action === "connect" ? `连接 ${names.get(op.source) ?? op.source} → ${names.get(op.target) ?? op.target}${op.slot ? " · " + op.slot : ""}` :
             `${op.action === "add" ? "添加" : "配置"} ${names.get(op.id) ?? op.id}${Object.keys(op.values).length ?
               ` · ${Object.entries(op.values).map(([key, value]) => `${key} = ${value}`).join("，")}` : ""}`;
           operations.append(element("li", "", summary));
@@ -254,20 +294,8 @@ export class WorkflowCanvas {
         setValues(node, op.values);
       } else {
         const source = refs.get(op.source), target = refs.get(op.target);
-        if (!source || !target || !acceptsInput(target.kind, definitions[source.kind].output)) {
-          throw new Error("方案连线的端口类型不匹配");
-        }
-        const index = edges.findIndex(edge => edge.target === target.id);
-        if (edges[index]?.source === source.id) continue;
-        if (index >= 0) edges.splice(index, 1);
-        const visited = new Set([target.id]);
-        let ancestor: string | undefined = source.id;
-        while (ancestor) {
-          if (visited.has(ancestor)) throw new Error("方案连线会形成循环");
-          visited.add(ancestor);
-          ancestor = edges.find(edge => edge.target === ancestor)?.source;
-        }
-        edges.push({ source: source.id, target: target.id });
+        if (!source || !target) throw new Error("方案引用了不存在的节点");
+        if (!connectEdge(edges, source, target, op.slot)) continue;
         changed.add(target.id);
       }
     }
@@ -290,6 +318,11 @@ export class WorkflowCanvas {
         graph.nodes.some((node) => !Object.hasOwn(definitions, node.kind) || !Number.isFinite(node.x) ||
           !Number.isFinite(node.y) || !node.values)) return null;
       for (const node of graph.nodes) {
+        // Existing one-card editors keep their IDs, PNG connections and IndexedDB drafts.
+        if (node.kind === "front" && node.values.analysis === "OpenAI 增强分析")
+          node.values.analysis = "Tripo 增强分析";
+        if (node.kind === "front" && node.values.analysis === "仅 Tripo") node.values.analysis = "标准生成";
+        if (!graph.namedPorts && node.kind === "pose") node.kind = "poseLegacy";
         for (const field of definitions[node.kind].fields ?? []) {
           if (typeof node.values[field.key] !== "string") node.values[field.key] = field.initial ?? "";
         }
@@ -304,8 +337,9 @@ export class WorkflowCanvas {
     try {
       const results: NonNullable<Graph["results"]> = {};
       for (const [id, output] of this.outputs) {
-        if (output && output.port !== "image") results[id] = output;
+        if (output && output.port !== "image" && !("model" in output)) results[id] = output;
       }
+      this.graph.namedPorts = true;
       this.graph.results = results;
       this.graph.pending = Object.fromEntries(this.pending);
       this.graph.images = Object.fromEntries(this.images);
@@ -442,8 +476,10 @@ export class WorkflowCanvas {
 
   private renderPalette(): void {
     const groups = new Map<string, HTMLElement>();
-    this.palette.append(element("h2", "", "节点库"));
+    this.palette.append(element("h2", "", "节点库"),
+      button("＋ 添加姿态流程", () => this.addPoseFlow(), "workflow-button workflow-pose-add"));
     for (const [key, definition] of Object.entries(definitions)) {
+      if (key === "poseLegacy") continue;
       const kind = key as NodeKind;
       let group = groups.get(definition.group);
       if (!group) {
@@ -455,6 +491,29 @@ export class WorkflowCanvas {
       const add = button(definition.title, () => this.addNode(kind), "workflow-library-item");
       group.append(add);
     }
+  }
+
+  private addPoseFlow(): void {
+    for (let y = 34; y + 410 < HEIGHT; y += 55) {
+      for (let x = 28; x + 1760 < WIDTH; x += 250) {
+        const cards = new Map(poseLayout.map(([key, kind, dx, dy, role]) =>
+          [key, newNode(kind, x + dx, y + dy, role ? { role } : {})]));
+        if ([...cards.values()].some(card => this.graph.nodes.some(n =>
+          Math.abs(n.x - card.x) < NODE_WIDTH + 18 && Math.abs(n.y - card.y) < 155))) continue;
+        const edges: Edge[] = [];
+        for (const [from, to, slot] of poseConnections) connectEdge(edges, cards.get(from)!, cards.get(to)!, slot);
+        this.graph.nodes.push(...cards.values());
+        this.graph.edges.push(...edges);
+        this.selection.clear();
+        this.selected = cards.get("action")!.id;
+        this.save();
+        this.render();
+        this.stage.scrollTo({ left: x - 25, top: y - 26 });
+        this.status.textContent = "已添加姿态流程。选择动作图、绑骨模型和外观图，点击「模型操作台」检查姿态。";
+        return;
+      }
+    }
+    this.status.textContent = "当前画布空间不足，请先整理卡片。";
   }
 
   private addNode(kind: NodeKind): void {
@@ -485,7 +544,7 @@ export class WorkflowCanvas {
       card.style.left = `${node.x}px`;
       card.style.top = `${node.y}px`;
       const head = element("div", "workflow-node-head");
-      const title = button(definition.title, () => void this.openCard(node), "workflow-node-title");
+      const title = button(titleOf(node), () => void this.openCard(node), "workflow-node-title");
       const move = button("⠿", () => {
         if (!this.selection.has(node.id)) this.setSelected(node.id);
       }, "workflow-node-move");
@@ -496,19 +555,24 @@ export class WorkflowCanvas {
       card.append(head);
 
       const ports = element("div", "workflow-ports");
-      if (definition.input) {
-        const inputs = [definition.input, ...(definition.additionalInputs ?? [])].map(port => PORT_LABELS[port]).join(" / ");
-        const input = button(inputs, () => this.finishConnection(node.id), "workflow-port input");
+      const slots = inputSlots(node.kind);
+      if (slots.length > 1) ports.classList.add("multi");
+      const inputs = element("div", "workflow-inputs");
+      for (const slot of slots) {
+        const label = node.kind === "poseStudio" ? "可动模型" : slot.label;
+        const input = button(label, () => this.finishConnection(node.id, slot.key), "workflow-port input");
         input.dataset.target = node.id;
-        input.dataset.port = definition.input;
-        input.setAttribute("aria-label", `${definition.title}输入 · ${inputs}`);
+        input.dataset.slot = slot.key;
+        input.dataset.port = slot.ports[0];
+        input.setAttribute("aria-label", `${titleOf(node)}输入 · ${label}`);
         input.disabled = this.locked(node.id);
-        ports.append(input);
+        inputs.append(input);
       }
+      if (slots.length) ports.append(inputs);
       if (definition.output) {
-        const output = button(PORT_LABELS[definition.output], () => this.beginConnection(node.id), "workflow-port output");
+        const output = button(node.kind === "poseStudio" ? "姿态图" : PORT_LABELS[definition.output], () => this.beginConnection(node.id), "workflow-port output");
         output.dataset.port = definition.output;
-        output.setAttribute("aria-label", `${definition.title}输出 · ${PORT_LABELS[definition.output]}`);
+        output.setAttribute("aria-label", `${titleOf(node)}输出 · ${PORT_LABELS[definition.output]}`);
         output.setAttribute("aria-pressed", String(this.connecting === node.id));
         output.addEventListener("pointerdown", (event) => this.startWireDrag(event, node.id));
         ports.append(output);
@@ -546,7 +610,7 @@ export class WorkflowCanvas {
       return;
     }
     const definition = definitions[node.kind];
-    this.inspector.append(element("strong", "workflow-inspector-title", definition.title));
+    if (node.kind !== "image") this.inspector.append(element("strong", "workflow-inspector-title", titleOf(node)));
     const locked = this.locked(node.id);
     const active = this.activeRun(node.id);
     if (active) {
@@ -558,6 +622,22 @@ export class WorkflowCanvas {
       }
     } else if (locked) {
       this.inspector.append(element("p", "", "正在使用此节点的输入，任务结束后可修改。"));
+    }
+    if (node.kind === "rig") {
+      this.inspector.append(rigField(this.files.get(node.id)?.model, locked, model => {
+        if (this.locked(node.id) || !this.find(node.id)) return;
+        this.invalidate(node.id);
+        if (model) {
+          this.files.set(node.id, { model });
+          const output = { port: "rig" as const, model };
+          this.outputs.set(node.id, output);
+          this.rememberImage(node.id, output);
+          this.states.set(node.id, { phase: "success", message: model.name });
+        } else this.files.delete(node.id);
+        this.save();
+        this.render();
+        if (this.preview.dialog.open) void this.openCard(node);
+      }));
     }
     for (const field of definition.fields ?? []) {
       if (node.kind === "generate" && field.key === "geometryQuality" && node.values.quality === "low") continue;
@@ -592,6 +672,25 @@ export class WorkflowCanvas {
         }
         continue;
       }
+      if (field.type === "file") {
+        this.inspector.append(createImageField({
+          label: node.kind === "photo" ? node.values.role : field.label, optional: field.key === "mask", file: this.files.get(node.id)?.[field.key], disabled: locked,
+          onChange: file => {
+            if (this.locked(node.id)) return;
+            const files = this.files.get(node.id) ?? {};
+            if (file) files[field.key] = file;
+            else delete files[field.key];
+            if (Object.keys(files).length) this.files.set(node.id, files);
+            else this.files.delete(node.id);
+            this.invalidate(node.id);
+            if (files.image) this.rememberImage(node.id, { port: "image", image: files.image, mask: files.mask });
+            this.save();
+            this.renderNodes();
+            if (this.preview.dialog.open) void this.openCard(node, undefined, false);
+          },
+        }));
+        continue;
+      }
       const label = element("label", "workflow-field", field.label);
       const control = field.type === "select" ? document.createElement("select") : document.createElement("input");
       if (control instanceof HTMLSelectElement) {
@@ -604,36 +703,17 @@ export class WorkflowCanvas {
         }
       } else {
         control.type = field.type;
-        if (field.type === "file") control.accept = ".png,.jpg,.jpeg,.webp";
         if (field.type === "number") control.step = "any";
       }
-      if (field.type === "file") {
-        const name = this.files.get(node.id)?.[field.key]?.name ?? "未选择文件";
-        label.append(element("small", "workflow-file-name", name));
-      } else {
-        control.value = node.values[field.key];
-      }
+      control.value = node.values[field.key];
       control.disabled = locked;
       control.addEventListener("change", () => {
         if (this.locked(node.id)) return;
-        if (control instanceof HTMLInputElement && field.type === "file") {
-          const files = this.files.get(node.id) ?? {};
-          const picked = control.files?.[0];
-          if (picked) files[field.key] = picked;
-          else delete files[field.key];
-          this.files.set(node.id, files);
-          this.renderInspector();
-        } else {
-          node.values[field.key] = control.value;
-        }
-        this.invalidate(node.id);
-        const picked = this.files.get(node.id);
-        if (node.kind === "image" && picked?.image) {
-          this.rememberImage(node.id, { port: "image", image: picked.image, mask: picked.mask });
-        }
+        node.values[field.key] = control.value;
+        if (node.kind !== "photo") this.invalidate(node.id);
         this.save();
         this.renderNodes();
-        if ((node.kind === "generate" && field.key === "quality") || (node.kind === "export" && field.key === "form") ||
+        if (node.kind === "photo" || (node.kind === "generate" && field.key === "quality") || (node.kind === "export" && field.key === "form") ||
             (node.kind === "super" && field.key === "source")) {
           this.renderInspector();
         }
@@ -641,46 +721,70 @@ export class WorkflowCanvas {
       });
       label.append(control);
       this.inspector.append(label);
-      if (field.type === "file" && this.files.get(node.id)?.[field.key]) {
-        const clear = button(`移除${field.key === "image" ? "参考图" : "分割图"}`, () => {
-          const files = this.files.get(node.id);
-          if (files) delete files[field.key];
+    }
+    const slots = inputSlots(node.kind);
+    let missing = false;
+    const incoming = this.graph.edges.filter(e => e.target === node.id);
+    for (const slot of slots) {
+      const upstream = incoming.find(edge => slotOf(edge) === slot.key);
+      if (upstream) {
+        const source = this.find(upstream.source)!;
+        const text = slots.length > 1 ? slot.label + " · " + titleOf(source) : "断开上游 · " + titleOf(source);
+        const disconnect = button(text, () => {
+          this.graph.edges.splice(this.graph.edges.indexOf(upstream), 1);
           this.invalidate(node.id);
-          if (files?.image) this.rememberImage(node.id, { port: "image", image: files.image, mask: files.mask });
           this.save();
           this.render();
           if (this.preview.dialog.open) void this.openCard(node);
         });
-        clear.disabled = locked;
-        label.after(clear);
+        disconnect.title = "断开" + slot.label + "输入";
+        if (slots.length > 1) disconnect.classList.add("workflow-disconnect");
+        disconnect.disabled = locked;
+        this.inspector.append(disconnect);
+      } else if (!definition.optionalInput) {
+        missing = true;
+        this.inspector.append(element("p", "", "请连接" + slot.label + "输入。"));
       }
     }
-    const upstream = this.graph.edges.find(({ target }) => target === node.id);
-    if (upstream) {
-      const disconnect = button(`断开上游 · ${definitions[this.find(upstream.source)!.kind].title}`, () => {
-        this.graph.edges.splice(this.graph.edges.indexOf(upstream), 1);
-        this.invalidate(node.id);
-        this.save();
-        this.render();
-        if (this.preview.dialog.open) void this.openCard(node);
-      });
-      disconnect.disabled = locked;
-      this.inspector.append(disconnect);
-    } else if (definition.optionalInput) {
-      this.inspector.append(element("p", "", "将基模或分割模型直接连到此卡片，打开即可划线切割。也可导入本地模型。"));
-    } else if (definition.input) {
-      this.inspector.append(element("p", "", `先连接${PORT_LABELS[definition.input]}输入，再运行此节点。`));
-    }
     const output = this.outputs.get(node.id);
-    if (output && output.port !== "image") {
+    if (node.kind === "poseLegacy" || node.kind === "poseStudio" || node.kind === "front" || node.kind === "back") {
+      if (output?.port === "image") {
+        const thumb = element("img", "workflow-pose-output");
+        const label = node.kind === "front" ? "前视图" : node.kind === "back" ? "后视图" : "姿态图";
+        thumb.alt = label;
+        const url = URL.createObjectURL(output.image);
+        thumb.onload = thumb.onerror = () => URL.revokeObjectURL(url);
+        thumb.src = url;
+        this.inspector.append(thumb, button("下载" + label, () => downloadLocal(output.image)));
+      }
+    }
+    const hints: Partial<Record<NodeKind, string>> = {
+      poseLegacy: "可接入动作图，也可直接编辑人偶或导入绑骨模型。",
+      pose: "根据动作图在本机求解姿态。可动模型接入「模型操作台」后可继续调整。",
+      poseStudio: "调整骨骼与镜头。确认后输出姿态图，关闭只保留本机草稿。",
+      front: "外观图决定角色，姿态图决定动作。运行会上传这两张图片并消耗 Tripo 积分。",
+      back: "用同一张外观图和已生成的前视图生成后视图。运行会消耗 Tripo 积分。",
+      multiview: "确认前后视图后，Tripo 将生成带贴图的 GLB。可接入基模预览或继续分割。",
+    };
+    if (hints[node.kind]) this.inspector.append(element("p", "", hints[node.kind]));
+    if (output && "model" in output && output.port === "posed") {
+      this.inspector.append(button("下载可动 GLB", () => downloadLocal(output.model)));
+    }
+    if (output?.port === "base") {
+      const link = element("a", "workflow-button workflow-download", "下载 GLB");
+      link.href = modelUrl(output.project);
+      link.download = "model.glb";
+      this.inspector.append(link);
+    }
+    if (output && output.port !== "image" && output.project) {
       this.inspector.append(element("small", "workflow-file-name", `输出项目 ${output.project.slice(0, 8)}`));
     }
     const actions = element("div", "workflow-inspector-actions");
     const run = button("运行此节点", () => void this.run(node.id), "workflow-button workflow-primary");
     const remove = button("删除节点", () => this.removeNode(node.id));
-    run.disabled = !this.canRun(node.id) || Boolean(definition.input && !definition.optionalInput && !upstream);
+    run.disabled = !this.canRun(node.id) || missing;
     remove.disabled = locked;
-    if (!this.preview.dialog.open) actions.append(button("查看卡片", () => void this.openCard(node)));
+    if (!this.preview.dialog.open) actions.append(button(node.kind === "poseStudio" || node.kind === "poseLegacy" ? "编辑姿态" : "查看卡片", () => void this.openCard(node)));
     actions.append(active ? this.stopButton(active) : run, remove);
     this.inspector.append(actions);
   }
@@ -843,11 +947,35 @@ export class WorkflowCanvas {
 
   private async openCard(node: WorkflowNode, input?: NodeOutput, refreshInspector = true, strict = false): Promise<void> {
     this.setSelected(node.id);
-    this.preview.parameters.append(this.inspector);
     const upstream = this.graph.edges.find(({ target }) => target === node.id);
     const source = upstream && this.find(upstream.source);
+    if (node.kind === "poseStudio" || node.kind === "poseLegacy") {
+      if (this.locked(node.id)) return;
+      const result = source && this.outputs.get(source.id);
+      const rig = result && "model" in result ? result : undefined;
+      if (node.kind === "poseStudio" && !rig) {
+        if (!source) this.status.textContent = "请先连接「图片摆姿态」或「绑骨模型输入」。";
+        else if (source.kind === "pose" || source.kind === "rig") await this.run(node.id, undefined, true);
+        return;
+      }
+      const photo = rig ? rig.photo : result?.port === "image" ? result.image : source && this.files.get(source.id)?.image;
+      if (source && !photo && !rig) {
+        this.status.textContent = "请先选择上游参考图或运行上游节点。";
+        return;
+      }
+      const image = await openPoseDialog(this.root, node.id, photo, undefined, rig);
+      if (image && !this.locked(node.id) && this.find(node.id)) {
+        this.invalidate(node.id);
+        this.cacheRecoveredImage(node.id, { port: "image", image }, "姿态已确认");
+        this.save();
+        this.render();
+        this.status.textContent = "姿态已确认，可将图像输出连接到下游节点。";
+      }
+      return;
+    }
+    this.preview.parameters.append(this.inspector);
     let output = this.outputs.get(node.id);
-    if (node.kind === "image" && this.files.get(node.id)?.image) {
+    if ((node.kind === "image" || node.kind === "photo") && this.files.get(node.id)?.image) {
       output = { port: "image", image: this.files.get(node.id)!.image };
     } else if (node.kind === "project" && !output) {
       const id = node.values.project?.match(/[a-f0-9]{32}/i)?.[0];
@@ -855,7 +983,7 @@ export class WorkflowCanvas {
     }
     const incoming = input ?? this.connectedModel(source);
     const previewNode = node.kind.startsWith("preview");
-    let exposed = output ?? incoming;
+    let exposed = output ?? (definitions[node.kind].slots ? undefined : incoming);
     if (!exposed && source?.kind === "project") {
       const id = source.values.project?.match(/[a-f0-9]{32}/i)?.[0];
       if (id) exposed = { port: "model", project: id };
@@ -946,6 +1074,7 @@ export class WorkflowCanvas {
     const visited = new Set<string>();
     for (const id of removed) {
       this.preview.removeDovetail(id);
+      if (["poseStudio", "poseLegacy"].includes(this.find(id)?.kind ?? "")) void removeDraft(id).catch(() => {});
       this.invalidate(id, visited);
       this.files.delete(id);
     }
@@ -1025,13 +1154,13 @@ export class WorkflowCanvas {
       window.removeEventListener("pointercancel", stop);
       if (!this.wirePointer) return;
       const element = document.elementFromPoint(point.clientX, point.clientY);
-      const target = element?.closest<HTMLElement>("[data-target]")?.dataset.target;
+      const target = element?.closest<HTMLElement>("[data-target]")?.dataset;
       if (point.type === "pointerup" && (element === this.surface || element === this.layer)) {
         this.openLinkMenu(id, point);
         return;
       }
       this.wirePointer = null;
-      if (point.type === "pointerup" && target) this.finishConnection(target);
+      if (point.type === "pointerup" && target?.target) this.finishConnection(target.target, target.slot);
       else {
         this.connecting = null;
         this.renderNodes();
@@ -1042,17 +1171,6 @@ export class WorkflowCanvas {
     window.addEventListener("pointercancel", stop);
   }
 
-  private wouldCycle(source: string, target: string): boolean {
-    const visited = new Set([target]);
-    let ancestor: string | undefined = source;
-    while (ancestor) {
-      if (visited.has(ancestor)) return true;
-      visited.add(ancestor);
-      ancestor = this.graph.edges.find(edge => edge.target === ancestor)?.source;
-    }
-    return false;
-  }
-
   private openLinkMenu(id: string, point: PointerEvent): void {
     const source = this.find(id);
     const type = source && definitions[source.kind].output;
@@ -1060,30 +1178,38 @@ export class WorkflowCanvas {
     const at = this.wirePointer;
     this.menu.replaceChildren(element("strong", "workflow-link-heading", `连接 ${PORT_LABELS[type]}`));
     this.menu.classList.add("workflow-link-menu");
-    const existing = this.graph.nodes.filter(node => !this.locked(node.id) && acceptsInput(node.kind, type) &&
-      !this.graph.edges.some(edge => edge.target === node.id) && !this.wouldCycle(id, node.id));
-    if (existing.length) {
+    const ancestors = this.ancestors(id);
+    const options = this.graph.nodes.flatMap(node => {
+      if (this.locked(node.id) || ancestors.has(node.id) ||
+          this.graph.edges.some(e => e.target === node.id && e.source === id)) return [];
+      return inputSlots(node.kind).filter(s => s.ports.includes(type) &&
+        !this.graph.edges.some(e => e.target === node.id && slotOf(e) === s.key)).map(slot => ({ node, slot }));
+    });
+    if (options.length) {
       this.menu.append(element("span", "workflow-link-caption", "连接现有节点"));
-      for (const node of existing) {
-        this.menu.append(button(definitions[node.kind].title, () => {
+      for (const { node, slot } of options) {
+        const label = titleOf(node) + (definitions[node.kind].slots ? " · " + slot.label : "");
+        this.menu.append(button(label, () => {
           this.closeMenu();
           this.connecting = id;
-          this.finishConnection(node.id);
+          this.finishConnection(node.id, slot.key);
         }));
       }
     }
     this.menu.append(element("span", "workflow-link-caption", "新建并连接"));
     for (const [kind, definition] of Object.entries(definitions)) {
-      if (!acceptsInput(kind as NodeKind, type)) continue;
-      this.menu.append(button(definition.title, () => {
-        this.closeMenu();
-        const x = Math.max(16, Math.min(WIDTH - NODE_WIDTH - 16, at.x));
-        const y = Math.max(16, Math.min(HEIGHT - 140, at.y - PORT_Y));
-        const node = newNode(kind as NodeKind, x, y);
-        this.graph.nodes.push(node);
-        this.connecting = id;
-        this.finishConnection(node.id);
-      }));
+      if (kind === "poseLegacy") continue;
+      for (const slot of inputSlots(kind as NodeKind).filter(s => s.ports.includes(type))) {
+        this.menu.append(button(definition.title + (definition.slots ? " · " + slot.label : ""), () => {
+          this.closeMenu();
+          const x = Math.max(16, Math.min(WIDTH - NODE_WIDTH - 16, at.x));
+          const y = Math.max(16, Math.min(HEIGHT - 140, at.y - PORT_Y));
+          const node = newNode(kind as NodeKind, x, y);
+          this.graph.nodes.push(node);
+          this.connecting = id;
+          this.finishConnection(node.id, slot.key);
+        }));
+      }
     }
     this.status.textContent = "请选择要连接的节点，或按 Esc 取消。";
     this.positionMenu(point.clientX, point.clientY);
@@ -1098,7 +1224,7 @@ export class WorkflowCanvas {
     this.drawWires();
   }
 
-  private finishConnection(id: string): void {
+  private finishConnection(id: string, slot?: string): void {
     if (this.locked(id)) return;
     const source = this.find(this.connecting);
     const target = this.find(id);
@@ -1107,16 +1233,18 @@ export class WorkflowCanvas {
       this.status.textContent = "先选择一个输出端口。";
       return;
     }
-    if (!acceptsInput(target.kind, definitions[source.kind].output)) {
-      this.status.textContent = "端口类型不匹配。";
+    try {
+      if (!connectEdge(this.graph.edges, source, target, slot)) {
+        this.connecting = null;
+        this.renderNodes();
+        return;
+      }
+    } catch (error) {
+      this.status.textContent = error instanceof Error ? error.message : "连线失败";
+      this.connecting = null;
+      this.renderNodes();
       return;
     }
-    if (this.wouldCycle(source.id, id)) {
-      this.status.textContent = "连线不能形成循环。";
-      return;
-    }
-    this.graph.edges = this.graph.edges.filter((edge) => edge.target !== id);
-    this.graph.edges.push({ source: source.id, target: id });
     this.connecting = null;
     this.status.textContent = "节点已连接。";
     this.invalidate(id);
@@ -1133,7 +1261,7 @@ export class WorkflowCanvas {
       ctx.clearRect(0, 0, WIDTH, HEIGHT);
       const line = (source: WorkflowNode, endX: number, endY: number, active: boolean) => {
         const x = source.x + NODE_WIDTH;
-        const y = source.y + PORT_Y;
+        const y = source.y + PORT_Y + (definitions[source.kind].slots ? 8 : 0);
         const curve = Math.max(55, Math.abs(endX - x) * 0.46);
         ctx.beginPath();
         ctx.moveTo(x, y);
@@ -1145,14 +1273,17 @@ export class WorkflowCanvas {
       for (const edge of this.graph.edges) {
         const source = this.find(edge.source);
         const target = this.find(edge.target);
-        if (source && target) line(source, target.x, target.y + PORT_Y, edge.source === this.selected || edge.target === this.selected);
+        if (!source || !target) continue;
+        const slots = inputSlots(target.kind);
+        const offset = slots.length > 1 ? 8 + (slots.findIndex(s => s.key === slotOf(edge)) - .5) * SLOT_GAP : 0;
+        line(source, target.x, target.y + PORT_Y + offset, edge.source === this.selected || edge.target === this.selected);
       }
       const source = this.find(this.connecting);
       if (source && this.wirePointer) line(source, this.wirePointer.x, this.wirePointer.y, true);
     });
   }
 
-  private rememberImage(id: string, output: Extract<NodeOutput, { port: "image" }>): void {
+  private rememberImage(id: string, output: LocalOutput): void {
     const key = this.images.get(id) ?? crypto.randomUUID().replaceAll("-", "");
     this.images.set(id, key);
     void saveImage(key, output).catch(() => {
@@ -1172,7 +1303,9 @@ export class WorkflowCanvas {
       this.status.textContent = "未找到本地图片缓存，请重新选择参考图或从任务记录恢复 Mask。";
       return;
     }
-    if (node.kind === "image") {
+    if (output.port !== definitions[node.kind].output) return;
+    if (node.kind === "rig" && "model" in output) this.files.set(id, { model: output.model });
+    if ((node.kind === "image" || node.kind === "photo") && output.port === "image") {
       this.files.set(id, { image: output.image, ...(output.mask ? { mask: output.mask } : {}) });
     }
     this.outputs.set(id, output);
@@ -1197,7 +1330,7 @@ export class WorkflowCanvas {
           const row = element("div", "workflow-history-row");
           row.classList.toggle("highlighted", taskId === item.id);
           const info = element("div", "");
-          const labels = { base: "基模", model: "分割模型", image: "图像 Mask" };
+          const labels = { base: "基模", model: "分割模型", image: "图像 Mask", front: "角色前视图", back: "角色后视图" };
           const phase = { running: item.stopping ? "正在停止" : item.progress + "%", success: "已完成", failed: "失败", cancelled: "已停止" };
           const date = new Date(item.updated * 1000).toLocaleString("zh-CN", { hour12: false });
           info.append(element("strong", "", labels[item.output] + " · " + phase[item.status]),
@@ -1253,6 +1386,7 @@ export class WorkflowCanvas {
   }
 
   private recoveryTarget(item: TaskRecord): WorkflowNode | undefined {
+    if (item.output === "front" || item.output === "back") return undefined;
     const kind = item.output === "base" ? "generate" : item.output === "image" ? "imageMask" : "project";
     const candidates = this.graph.nodes.filter(n => n.kind === kind && !this.outputs.has(n.id) &&
       !this.locked(n.id) && (kind !== "project" || n.values.project === item.id));
@@ -1316,10 +1450,11 @@ export class WorkflowCanvas {
   private recoverRecord(item: TaskRecord, existing?: WorkflowNode, target?: WorkflowNode): void {
     let node = existing ?? target;
     if (!node) {
-      const kind = item.output === "base" ? "baseProject" : item.output === "image" ? "imageMask" : "project";
+      const kind = item.output === "front" || item.output === "back" ? item.output :
+        item.output === "base" ? "baseProject" : item.output === "image" ? "imageMask" : "project";
       this.addNode(kind);
       node = this.find(this.selected)!;
-      if (kind !== "imageMask") node.values.project = item.id;
+      if (kind === "baseProject" || kind === "project") node.values.project = item.id;
     }
     this.setSelected(node.id);
     if (!existing && !this.locked(node.id)) {
@@ -1333,6 +1468,7 @@ export class WorkflowCanvas {
   }
 
   private async recoverInputs(node: WorkflowNode, project: string): Promise<void> {
+    if (definitions[node.kind].slots) return;
     const upstream = (id: string) => this.find(this.graph.edges.find(e => e.target === id)?.source ?? null);
     const source = upstream(node.id);
     if (!source || this.images.has(source.id) || this.outputs.has(source.id) || this.pending.has(source.id)) return;
@@ -1365,22 +1501,11 @@ export class WorkflowCanvas {
   }
 
   private ancestors(id: string): Set<string> {
-    const chain = new Set<string>();
-    let next: string | undefined = id;
-    while (next && !chain.has(next)) {
-      chain.add(next);
-      next = this.graph.edges.find(edge => edge.target === next)?.source;
-    }
-    return chain;
+    return upstreamIds(this.graph.edges, id);
   }
 
   private canRun(id: string): boolean {
-    if (this.locked(id)) return false;
-    for (const source of this.ancestors(id)) {
-      if (this.outputs.has(source) && source !== id) break;
-      if (this.locked(source)) return false;
-    }
-    return true;
+    return ![...this.ancestors(id)].some(source => this.locked(source) && (source === id || !this.outputs.has(source)));
   }
 
   private stopButton(run: Run, compact = false): HTMLButtonElement {
@@ -1419,10 +1544,28 @@ export class WorkflowCanvas {
     if (detail && this.selected === id) detail.textContent = message;
   }
 
-  private async run(id?: string, resume?: string): Promise<void> {
+  private async run(id?: string, resume?: string, localOnly = false): Promise<void> {
     if (!resume && (id ? !this.canRun(id) : this.runs.size > 0)) return;
     if (id && !this.find(id)) return;
+    if (id && !resume && ["poseStudio", "poseLegacy"].includes(this.find(id)!.kind) && this.outputs.has(id)) {
+      return this.openCard(this.find(id)!);
+    }
     if (id && !resume) {
+      try {
+        const branch = pendingBranch(this.graph.nodes, this.graph.edges, id, key => this.outputs.has(key));
+        for (const node of branch) {
+          if (localOnly && !["photo", "image", "rig", "pose", "poseStudio"].includes(node.kind))
+            throw Error("打开操作台前，请先运行上游的「" + titleOf(node) + "」。");
+          const files = this.files.get(node.id);
+          if ((node.kind === "photo" || node.kind === "image") && !files?.image)
+            throw Error("请先在「" + titleOf(node) + "」中选择图片。");
+          if (node.kind === "rig" && !files?.model)
+            throw Error("请在「绑骨模型输入」中导入 GLB / FBX，或使用标准人偶。");
+        }
+      } catch (error) {
+        this.status.textContent = error instanceof Error ? error.message : String(error);
+        return;
+      }
       this.invalidate(id);
       // A manually started branch takes ownership of its work. The workflow
       // must not retry a stopped or failed manual task when it reaches it.
@@ -1453,9 +1596,24 @@ export class WorkflowCanvas {
       if (visiting.has(node.id)) throw new Error("工作流中存在循环");
       visiting.add(node.id);
       const definition = definitions[node.kind];
-      const incoming = this.graph.edges.find(edge => edge.target === node.id);
-      const source = incoming && this.find(incoming.source);
-      const input = source && !resume ? await runNode(source) : undefined;
+      const inputs: Record<string, NodeOutput> = {};
+      if (!resume) {
+        const slots = inputSlots(node.kind);
+        const incoming = slots.map(slot => {
+          const edge = this.graph.edges.find(e => e.target === node.id && slotOf(e) === slot.key);
+          const source = edge && this.find(edge.source);
+          if ((!source || !slot.ports.includes(definitions[source.kind].output!)) && !definition.optionalInput)
+            throw Error(definition.title + " · 请连接" + slot.label);
+          return { slot, source };
+        });
+        for (const { slot, source } of incoming) {
+          if (!source) continue;
+          const result = await runNode(source);
+          if (!result || !slot.ports.includes(result.port)) throw Error("上游未输出" + slot.label);
+          inputs[slot.key] = result;
+        }
+      }
+      const input = inputs.input;
       signal.throwIfAborted();
       run.current = node.id;
       let latest = "";
@@ -1483,10 +1641,17 @@ export class WorkflowCanvas {
           ]);
           output = result;
         } else {
-          if (definition.input && !acceptsInput(node.kind, input?.port) && !(definition.optionalInput && !source)) {
-            throw new Error("请连接" + PORT_LABELS[definition.input] + "输入");
-          }
-          if (node.kind === "dovetail") {
+          const task = { signal, started: (project: string) => {
+            this.pending.set(node.id, project);
+            this.save();
+          } };
+          if (definition.slots || node.kind === "poseStudio" || node.kind === "poseLegacy") {
+            output = await runPoseCard(this.root, node, inputs, report, task);
+          } else if (node.kind === "rig") {
+            const model = this.files.get(node.id)?.model;
+            if (!model) throw Error("请导入绑骨 GLB / FBX，或使用标准人偶");
+            output = { port: "rig", model };
+          } else if (node.kind === "dovetail") {
             await this.openCard(node, input, true, true);
           } else {
             output = await executeNode(node.kind, node.values, this.files.get(node.id) ?? {}, input, {
@@ -1502,21 +1667,18 @@ export class WorkflowCanvas {
               preview: () => (id !== node.id && this.graph.edges.some(edge => edge.source === node.id)) ||
                 (this.preview.dialog.open && this.selected !== node.id)
                 ? Promise.resolve() : this.openCard(node, input),
-            }, report, { signal, started: project => {
-              this.pending.set(node.id, project);
-              this.save();
-            } });
+            }, report, task);
           }
         }
         signal.throwIfAborted();
         this.pending.delete(node.id);
         this.outputs.set(node.id, output);
-        if (output?.port === "image") this.rememberImage(node.id, output);
+        if (output && (output.port === "image" || "model" in output)) this.rememberImage(node.id, output);
         const showDetail = node.kind === "agent" || node.kind === "export" || node.kind === "super";
-        this.states.set(node.id, { phase: "success", message: showDetail ? latest || "已完成" : "已完成" });
+        this.states.set(node.id, { phase: "success", message: output?.port === "posed" ? output.report ?? "已摆姿" : showDetail ? latest || "已完成" : "已完成" });
         this.save();
         run.current = undefined;
-        if (output && !appliedView && !node.kind.startsWith("preview") && this.preview.dialog.open && this.selected === node.id) {
+        if (output && node.kind !== "poseLegacy" && node.kind !== "poseStudio" && !appliedView && !node.kind.startsWith("preview") && this.preview.dialog.open && this.selected === node.id) {
           void this.openCard(node);
         }
         return output;

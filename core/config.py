@@ -1,47 +1,63 @@
-"""全局配置：从项目根目录 .env 加载，core 内其余模块只读这里。"""
+"""全局配置：默认从项目根目录 .env 加载，容器可指定独立的配置文件。"""
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
-import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from threading import RLock
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")
+ENV_FILE = Path(os.getenv("WORKBENCH_ENV_FILE") or ROOT / ".env")
 
-TRIPO_API_KEY: str = os.getenv("TRIPO_API_KEY", "").strip()
-TRIPO_BASE_URL: str = os.getenv("TRIPO_BASE_URL", "https://openapi.tripo3d.ai/v3").rstrip("/")
-TRIPO_MOCK: bool = os.getenv("TRIPO_MOCK", "0").strip() == "1"
+
+def _load_settings():
+    for name, value in dotenv_values(ENV_FILE).items():
+        if value is not None and not name.endswith("API_KEY"):
+            os.environ.setdefault(name, value)
+
+
+_load_settings()
+
+# 密钥仅属于发起请求的浏览器。旧版 .env 中的 Key 不作为默认值。
+TRIPO_MOCK = os.getenv("TRIPO_MOCK", "0").strip() == "1"
 TRIPO_REGIONS = {"cn": "https://openapi.tripo3d.com/v3", "intl": "https://openapi.tripo3d.ai/v3"}
-_REGION_KEY_NAMES = {"cn": "TRIPO_CN_API_KEY", "intl": "TRIPO_INTL_API_KEY"}
-_region_keys = {region: os.getenv(name, "").strip() for region, name in _REGION_KEY_NAMES.items()}
-_settings_lock = RLock()
-# 显式代理（如 http://127.0.0.1:7890）。优先级：TRIPO_PROXY > 环境变量 > 注册表系统代理 > 直连
-TRIPO_PROXY: str = os.getenv("TRIPO_PROXY", "").strip()
+TRIPO_CHAT_MODEL = os.getenv("TRIPO_CHAT_MODEL", "").strip() or "gpt-6-astra"
+TRIPO_PROXY = os.getenv("TRIPO_PROXY", "").strip()
 
-# 智能 UV（POST /mesh/uv）在国际测试服跑通；正式环境常 404。
-# 有专用 Key 时只把模型上传到测试服重展 UV，生成/分割/贴图仍走正式环境。
-TRIPO_STAGING_BASE_URL: str = os.getenv(
-    "TRIPO_STAGING_BASE_URL", "https://openapi-staging.tripo3d.ai/v3"
-).rstrip("/")
-TRIPO_INTL_STAGING_API_KEY: str = os.getenv("TRIPO_INTL_STAGING_API_KEY", "").strip()
 
-# 对话调 Mask：OpenAI 官方视觉对话整理标签，Tripo banana_pro 根据参考图出 Mask。
-# LLM_* 作为旧配置名兼容读取；新配置统一使用 OPENAI_*。
-OPENAI_BASE_URL: str = os.getenv(
-    "OPENAI_BASE_URL",
-    os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
-).rstrip("/")
-OPENAI_API_KEY: str = os.getenv(
-    "OPENAI_API_KEY", os.getenv("LLM_API_KEY", "")
-).strip()
-OPENAI_MODEL: str = os.getenv(
-    "OPENAI_MODEL", os.getenv("LLM_MODEL", "gpt-5.5")
-).strip()
+@dataclass(frozen=True)
+class TripoSession:
+    region: str = "cn"
+    key: str = field(default="", repr=False)
+
+    @property
+    def base_url(self) -> str:
+        return TRIPO_REGIONS[self.region]
+
+    def redact(self, text: str) -> str:
+        return text.replace(self.key, "[redacted]") if self.key else text
+
+
+_session = ContextVar("tripo_session", default=TripoSession())
+
+
+def tripo_session() -> TripoSession:
+    return _session.get()
+
+
+@contextmanager
+def use_tripo(session: TripoSession):
+    token = _session.set(session)
+    try:
+        yield
+    finally:
+        _session.reset(token)
+
 
 # 工作台森林边框背景：可在 .env 指向本地 PNG/JPG/WebP 文件。
 FOREST_BACKGROUND_PATH: str = os.getenv("FOREST_BACKGROUND_PATH", "").strip()
@@ -126,72 +142,3 @@ def _windows_proxy() -> str | None:
         entries = dict(p.split("=", 1) for p in server.split(";") if "=" in p)
         server = entries.get("https") or entries.get("http") or ""
     return f"http://{server}" if server else None
-
-
-def _persist_env(updates: dict[str, str]) -> None:
-    """就地更新 .env 中的键值；不存在的键追加到末尾，保留注释与顺序。"""
-    env_path = ROOT / ".env"
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-    remaining = dict(updates)
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key = stripped.split("=", 1)[0].strip()
-        if key in remaining:
-            lines[i] = f"{key}={remaining.pop(key)}"
-    lines.extend(f"{k}={v}" for k, v in remaining.items())
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ROOT, delete=False) as temp:
-            temp_path = Path(temp.name)
-            temp.write("\n".join(lines) + "\n")
-        temp_path.replace(env_path)
-    finally:
-        if temp_path:
-            temp_path.unlink(missing_ok=True)
-
-
-def tripo_region() -> str:
-    return next((region for region, url in TRIPO_REGIONS.items() if TRIPO_BASE_URL == url), "custom")
-
-
-def tripo_credentials() -> tuple[str, str]:
-    with _settings_lock:
-        return TRIPO_BASE_URL, TRIPO_API_KEY
-
-
-def tripo_region_key(region: str) -> str:
-    with _settings_lock:
-        return TRIPO_API_KEY if region == tripo_region() else _region_keys.get(region, "")
-
-
-def set_api_key(api_key: str, region: str | None = None) -> None:
-    """运行时更新 Tripo 密钥并持久化到 .env，后续新任务立即生效。空串清除密钥。"""
-    global TRIPO_API_KEY, TRIPO_BASE_URL, TRIPO_MOCK
-    with _settings_lock:
-        current = tripo_region()
-        target = region or current
-        key = api_key.strip()
-        updates = {"TRIPO_API_KEY": key, "TRIPO_MOCK": "0"}
-        saved_keys = _region_keys.copy()
-        if current in _REGION_KEY_NAMES:
-            saved_keys[current] = TRIPO_API_KEY
-            updates[_REGION_KEY_NAMES[current]] = TRIPO_API_KEY
-        if target in _REGION_KEY_NAMES:
-            saved_keys[target] = key
-            updates[_REGION_KEY_NAMES[target]] = key
-        target_url = TRIPO_REGIONS[target] if region else TRIPO_BASE_URL
-        if region:
-            updates["TRIPO_BASE_URL"] = target_url
-        _persist_env(updates)
-        _region_keys.update(saved_keys)
-        TRIPO_API_KEY, TRIPO_BASE_URL, TRIPO_MOCK = key, target_url, False
-
-
-def set_proxy(proxy: str) -> None:
-    """运行时更新 TRIPO_PROXY 并持久化到 .env，后续新任务立即生效。空串清除。"""
-    global TRIPO_PROXY
-    with _settings_lock:
-        _persist_env({"TRIPO_PROXY": proxy.strip()})
-        TRIPO_PROXY = proxy.strip()

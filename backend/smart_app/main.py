@@ -13,19 +13,20 @@ import json
 import queue
 import random
 import re
-import threading
 import time
 from dataclasses import asdict
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from PIL import Image
 
 from core import config, exporters, mesh_ops
+from core.pose_views import generate_view
 from core.errors import ExportError, PipelineCancelled, TripoError
 from core.mask_colors import recolor_mask
 from core.super_completion import extract_part_mask, generate_part_model, apply_part_model
@@ -52,17 +53,14 @@ from core.pipeline_smart import (
     run_texture,
 )
 
-from . import canvas_agent, workflow_agent
+from . import canvas_agent, pose, workflow_agent
+from .tripo_session import TripoSessionMiddleware, job_thread
 from .jobstore import PROJECTS, SMART_JOBS_DIR, Project
 
 app = FastAPI(title="smart-segment")
+app.include_router(pose.router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(TripoSessionMiddleware)
 
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -136,8 +134,8 @@ def _check_image(upload: UploadFile) -> str:
 
 
 def _check_key() -> None:
-    if not config.TRIPO_MOCK and not config.TRIPO_API_KEY:
-        raise HTTPException(400, "未配置 Tripo API Key，请点击左上角徽标设置后再开始")
+    if not config.TRIPO_MOCK and not config.tripo_session().key:
+        raise HTTPException(400, "请先在「连接设置」中验证 Tripo API Key")
 
 
 def _check_granularity(granularity: str) -> None:
@@ -217,7 +215,7 @@ def _reserve_task(project: Project, stage: str, message: str) -> None:
 
 def _fail(project: Project, exc: Exception) -> None:
     project.finish_task(lambda data: data.update(
-        status="failed", error=f"{type(exc).__name__}: {exc}", message="失败",
+        status="failed", error=config.tripo_session().redact(f"{type(exc).__name__}: {exc}"), message="失败",
     ))
 
 
@@ -269,11 +267,11 @@ def _run_segment(project: Project, image_path: Path | None, options: PipelineOpt
         _fail(project, exc)
 
 
-def _run_base(project: Project, image_path: Path, options: PipelineOptions) -> None:
+def _run_base(project: Project, image_path: Path, options: PipelineOptions, back_path: Path | None = None) -> None:
     try:
         generation = run_generate_base(
             project.workdir, image_path, options, _progress(project),
-            cancel_check=project.cancel_requested, standalone=True,
+            cancel_check=project.cancel_requested, standalone=True, back_path=back_path,
         )
         project.finish_task(lambda data: data.update(
             generation=generation, status="success", stage="generated", progress=100,
@@ -347,7 +345,7 @@ def _run_mask_chat(
 
         project.finish_task(save)
     except Exception as exc:
-        detail = f"{type(exc).__name__}: {exc}"
+        detail = config.tripo_session().redact(f"{type(exc).__name__}: {exc}")
 
         def save_fail(data):
             chat = data.get("mask_chat") or {
@@ -443,21 +441,92 @@ def _run_texture(project: Project, pbr: bool, texture_quality: str) -> None:
 
 # ---------------- 项目与分割 ----------------
 
+async def _view_input(upload: UploadFile) -> tuple[str, bytes]:
+    suffix = _check_image(upload)
+    data = await upload.read(20 * 1024 * 1024 + 1)
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(413, "单张视图不能超过 20 MB")
+    try:
+        with Image.open(BytesIO(data)) as img:
+            if img.format not in ("JPEG", "PNG", "WEBP") or img.width * img.height > 36_000_000:
+                raise HTTPException(422, "请使用 3600 万像素以内的 PNG、JPG 或 WebP 图片")
+            img.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "图片损坏或尺寸不受支持") from exc
+    return suffix, data
+
+
+def _run_view(project: Project, side: str, appearance: Path, guide: Path, analyze: bool):
+    try:
+        result = generate_view(side, appearance, guide, analyze, _progress(project), project.cancel_requested)
+        label = "前视图" if side == "front" else "后视图"
+        project.finish_task(lambda data: data.update(
+            **result, status="success", stage=side, progress=100, error=None,
+            message=label + ("模拟结果" if config.TRIPO_MOCK else "已生成"),
+        ))
+    except Exception as exc:
+        _fail(project, exc)
+
+
+@app.post("/api/pose/views/{side}", status_code=202)
+async def create_view(side: Literal["front", "back"], appearance: UploadFile, guide: UploadFile,
+                      analyze: bool = Form(False)):
+    _check_key()
+    ext, first = await _view_input(appearance)
+    guide_ext, second = await _view_input(guide)
+    project = PROJECTS.create("角色前视图" if side == "front" else "角色后视图")
+    first_path = project.workdir / f"input{ext}"
+    second_path = project.workdir / f"guide{guide_ext}"
+    first_path.write_bytes(first)
+    second_path.write_bytes(second)
+    project.update(workflow_output=side, stage=side)
+    job_thread(target=_run_view, args=(project, side, first_path, second_path, analyze and side == "front")).start()
+    return {"project_id": project.id}
+
+
+@app.get("/api/projects/{project_id}/view")
+def read_view(project_id: str):
+    project = _project(project_id)
+    path = project.workdir / "view.png"
+    if project.snapshot()["status"] != "success" or not path.is_file():
+        raise HTTPException(404, "尚无可用视图")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.post("/api/pose/multiview", status_code=202)
+async def create_multiview(front: UploadFile, back: UploadFile, confirmed: bool = Form(False),
+                           face_limit: int = Form(1500000, ge=1000, le=1500000)):
+    if not confirmed:
+        raise HTTPException(409, "请先检查并确认前后视图")
+    _check_key()
+    ext, first = await _view_input(front)
+    back_ext, second = await _view_input(back)
+    if first == second:
+        raise HTTPException(422, "前后视图是同一张图，请检查连线")
+    project = PROJECTS.create("Tripo 多视图建模")
+    front_path = project.workdir / f"input{ext}"
+    back_path = project.workdir / f"back{back_ext}"
+    front_path.write_bytes(first)
+    back_path.write_bytes(second)
+    project.update(workflow_output="base", input_mode="multiview")
+    options = PipelineOptions(model_quality="high", face_limit=face_limit)
+    job_thread(target=_run_base, args=(project, front_path, options, back_path)).start()
+    return {"project_id": project.id}
+
+
 @app.post("/api/image-mask", status_code=202)
 async def create_image_mask(image: UploadFile, message: str = Form(...)):
     _check_key()
     if not message.strip() or len(message) > 1000:
         raise HTTPException(422, "请输入 1–1000 字的部件划分描述")
-    if not config.TRIPO_MOCK and not config.OPENAI_API_KEY:
-        raise HTTPException(409, "图像 Mask 生成需要配置 OpenAI API Key")
     suffix = _check_image(image)
     project = PROJECTS.create("图像 Mask")
     project.update(workflow_output="image")
     path = project.workdir / f"input{suffix}"
     path.write_bytes(await image.read())
-    threading.Thread(
+    job_thread(
         target=_run_mask_chat, args=(project, message.strip(), "image_mask"),
-        kwargs={"reference_image": path}, daemon=True,
+        kwargs={"reference_image": path},
     ).start()
     return {"project_id": project.id}
 
@@ -527,7 +596,7 @@ async def create_project(
         geometry_quality=geometry_quality,
     )
     if generate_only:
-        threading.Thread(target=_run_base, args=(project, image_path, options), daemon=True).start()
+        job_thread(target=_run_base, args=(project, image_path, options)).start()
         return {"project_id": project.id}
     target = _run_reference_mask_segment if mask_path else _run_segment
     args = (
@@ -535,7 +604,7 @@ async def create_project(
         if mask_path
         else (project, image_path, options)
     )
-    threading.Thread(target=target, args=args, daemon=True).start()
+    job_thread(target=target, args=args).start()
     return {"project_id": project.id}
 
 
@@ -551,7 +620,7 @@ def resegment_project(project_id: str, req: SegmentRequest):
         granularity=req.granularity, hint=(req.hint or "").strip() or None
     )
     _reserve_task(project, "segment", "准备重新分割")
-    threading.Thread(target=_run_segment, args=(project, None, options), daemon=True).start()
+    job_thread(target=_run_segment, args=(project, None, options)).start()
     return {"project_id": project.id, "status": "running"}
 
 
@@ -566,19 +635,14 @@ def segment_uploaded_mask(project_id: str):
     if not path or not Path(path).is_file():
         raise HTTPException(409, "请先生成图像 Mask，或在参考图节点上传分割图")
     _reserve_task(project, "segment", "准备按图像 Mask 分割")
-    threading.Thread(target=_run_mask_segment, args=(project, Path(path)), daemon=True).start()
+    job_thread(target=_run_mask_segment, args=(project, Path(path))).start()
     return {"status": "running"}
 
 
 @app.post("/api/projects/{project_id}/mask-chat", status_code=202)
 def mask_chat(project_id: str, req: MaskChatRequest):
-    """OpenAI 视觉对话整理标签，再由 Tripo banana_pro 生成 Mask 候选。"""
+    """Tripo 视觉对话整理标签，再由 Tripo banana_pro 生成 Mask 候选。"""
     _check_key()
-    if not (config.OPENAI_API_KEY or config.TRIPO_MOCK):
-        raise HTTPException(
-            409,
-            "尚未配置 OpenAI 官方 API：请在 .env 设置 OPENAI_API_KEY",
-        )
     project = _project(project_id)
     snap = project.snapshot()
     if snap.get("generation") is None:
@@ -614,10 +678,9 @@ def mask_chat(project_id: str, req: MaskChatRequest):
         error=None,
         mask_chat=pending_chat,
     )
-    threading.Thread(
+    job_thread(
         target=_run_mask_chat,
         args=(project, message, snap.get("stage"), req.retry),
-        daemon=True,
     ).start()
     return {"status": "running"}
 
@@ -651,7 +714,7 @@ def segment_with_mask(project_id: str):
         message="准备按 Mask 重新分割",
         error=None,
     )
-    threading.Thread(target=_run_mask_segment, args=(project,), daemon=True).start()
+    job_thread(target=_run_mask_segment, args=(project,)).start()
     return {"status": "running"}
 
 
@@ -682,7 +745,7 @@ def recent_projects():
         message = data.get("message")
         if "[2018]" in (data.get("error") or ""):
             message = "Tripo 处理超时（2018）"
-        has_input = output in {"base", "image"} and any(
+        has_input = data.get("input_mode") != "multiview" and output in {"base", "image"} and any(
             (path.parent / f"input{suffix}").is_file() for suffix in ALLOWED_IMAGE_SUFFIXES
         )
         items.append(dict(id=project_id, updated=modified, output=output, stage=stage,
@@ -740,7 +803,7 @@ def instruct_canvas(project_id: str, req: canvas_agent.CanvasInstruction):
     try:
         return canvas_agent.plan(message, context)
     except TripoError as exc:
-        raise HTTPException(502, "画布 Agent 请求失败，请检查 OpenAI 配置与网络") from exc
+        raise HTTPException(502, f"画布 Agent 请求失败，{exc}") from exc
     except ValidationError as exc:
         raise HTTPException(502, "画布 Agent 返回了无效操作，请换种说法重试") from exc
 
@@ -752,7 +815,7 @@ def instruct_workflow(req: workflow_agent.WorkflowRequest):
     try:
         return workflow_agent.plan(req)
     except TripoError as exc:
-        raise HTTPException(502, "工作流 Agent 请求失败，请检查 OpenAI 配置与网络") from exc
+        raise HTTPException(502, f"工作流 Agent 请求失败，{exc}") from exc
     except ValidationError as exc:
         raise HTTPException(502, "工作流 Agent 返回了无效方案，请重试") from exc
 
@@ -967,18 +1030,20 @@ def project_mask(project_id: str):
 
 @app.post("/api/projects/{project_id}/complete", status_code=202)
 def complete_project(project_id: str):
+    _check_key()
     project = _project(project_id)
     snap = project.snapshot()
     round_name = _active_round(snap)["name"]
     _reserve_task(project, "complete", "准备补全模型")
-    threading.Thread(
-        target=_run_completion, args=(project, round_name, None), daemon=True
+    job_thread(
+        target=_run_completion, args=(project, round_name, None)
     ).start()
     return {"status": "running"}
 
 
 @app.post("/api/projects/{project_id}/retry", status_code=202)
 def retry_parts(project_id: str, req: RetryRequest):
+    _check_key()
     project = _project(project_id)
     snap = project.snapshot()
     target = _active_round(snap)
@@ -992,8 +1057,8 @@ def retry_parts(project_id: str, req: RetryRequest):
     if unknown := set(names) - known:
         raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
     _reserve_task(project, "complete", "准备补全部件")
-    threading.Thread(
-        target=_run_completion, args=(project, target["name"], names), daemon=True
+    job_thread(
+        target=_run_completion, args=(project, target["name"], names)
     ).start()
     return {"status": "running", "part_names": names}
 
@@ -1057,7 +1122,7 @@ def _run_super_completion(project: Project, snap: dict, names: list[str], image,
             project.finish_task(lambda data: data.update(
                 status="success", stage="completed",
                 message=f"已生成 {len(finished)}/{len(jobs)} 个结果，后续任务中断",
-                error=f"{type(exc).__name__}: {exc}",
+                error=config.tripo_session().redact(f"{type(exc).__name__}: {exc}"),
             ))
 
 
@@ -1131,7 +1196,7 @@ def super_complete_project(project_id: str, req: SuperCompleteRequest):
     if len(jobs) > 1:
         args += (jobs[1:],)
     kwargs = {"original_image": original_image, "prompt": prompt} if original_image is not None else {}
-    threading.Thread(target=_run_super_completion, args=args, kwargs=kwargs, daemon=True).start()
+    job_thread(target=_run_super_completion, args=args, kwargs=kwargs).start()
     return {"status": "running"}
 
 
@@ -1264,8 +1329,8 @@ def smart_uv_project(project_id: str, req: SmartUvRequest):
         message="准备智能 UV",
         error=None,
     )
-    threading.Thread(
-        target=_run_smart_uv, args=(project, req.bake), daemon=True
+    job_thread(
+        target=_run_smart_uv, args=(project, req.bake)
     ).start()
     return {"status": "running"}
 
@@ -1314,10 +1379,9 @@ def texture_project(project_id: str, req: TextureRequest):
         message="准备生成贴图",
         error=None,
     )
-    threading.Thread(
+    job_thread(
         target=_run_texture,
         args=(project, req.pbr, req.texture_quality),
-        daemon=True,
     ).start()
     return {"status": "running"}
 
@@ -1411,7 +1475,7 @@ def export_project(project_id: str, req: ExportRequest):
     destination.parent.mkdir(exist_ok=True)
 
     tripo_client = None
-    if req.format == "fbx" and not config.TRIPO_MOCK and config.TRIPO_API_KEY:
+    if req.format == "fbx" and not config.TRIPO_MOCK and config.tripo_session().key:
         tripo_client = make_client()
 
     try:
@@ -1426,7 +1490,7 @@ def export_project(project_id: str, req: ExportRequest):
     except ExportError as exc:
         raise HTTPException(422, str(exc))
     except TripoError as exc:
-        raise HTTPException(502, f"Tripo 转换失败: {exc}")
+        raise HTTPException(502, config.tripo_session().redact(f"Tripo 转换失败: {exc}"))
     headers = {}
     if warning:
         # ASCII-only header：中文警告放 URL 编码，前端 decodeURIComponent 展示
@@ -1446,89 +1510,37 @@ def health():
         "ok": True,
         "service": "smart",
         "mock": config.TRIPO_MOCK,
-        "has_key": bool(config.TRIPO_API_KEY),
         "blender": exporters.find_blender(),
     }
 
 
-def _masked_key() -> str | None:
-    key = config.TRIPO_API_KEY
-    if not key:
-        return None
-    return f"{key[:4]}…{key[-4:]}" if len(key) > 8 else "…"
-
-
 @app.get("/api/settings")
 def get_settings():
-    return {
-        "mock": config.TRIPO_MOCK,
-        "has_key": bool(config.TRIPO_API_KEY),
-        "openai_ready": bool(config.OPENAI_API_KEY or config.TRIPO_MOCK),
-        "smart_uv_ready": bool(
-            config.TRIPO_INTL_STAGING_API_KEY or config.TRIPO_API_KEY or config.TRIPO_MOCK
-        ),
-        "smart_uv_staging": bool(config.TRIPO_INTL_STAGING_API_KEY or config.TRIPO_MOCK),
-        "key_masked": _masked_key(),
-        "tripo_region": config.tripo_region(),
-        "tripo_saved_regions": [region for region in config.TRIPO_REGIONS if config.tripo_region_key(region)],
-        "proxy": config.TRIPO_PROXY or None,
-        "proxy_effective": config.resolve_proxy(),
-    }
+    return {"mock": config.TRIPO_MOCK, "chat_model": config.TRIPO_CHAT_MODEL}
 
 
-class ApiKeyRequest(BaseModel):
-    api_key: str
-    verify: bool = True  # 保存前调余额接口校验密钥有效性
-    region: Literal["cn", "intl"] | None = None
+@app.post("/api/settings/verify")
+def verify_api_key():
+    """验证本次请求的密钥。仅返回余额，不保存密钥或改变其他用户的设置。"""
+    from core.tripo_client import TripoClient
+    from core.errors import TripoConnectionError
 
-
-@app.post("/api/settings/api-key")
-def set_api_key(req: ApiKeyRequest):
-    """保存 Tripo API Key（写入 .env 并即时生效）。空串清除密钥。"""
-    key = req.api_key.strip()
-    if req.region and not key:
-        key = config.tripo_region_key(req.region)
-        if not key:
-            raise HTTPException(400, "请填写所选站点的正式 Tripo API Key")
-    if any(char.isspace() for char in key):
-        raise HTTPException(400, "Tripo API Key 应为单行且不含空格")
-    balance: float | None = None
-
-    if key and (req.verify or req.region):
-        from core.tripo_client import TripoClient
-
+    if config.TRIPO_MOCK:
+        raise HTTPException(409, "演示模式不验证真实密钥")
+    _check_key()
+    try:
+        client = TripoClient(timeout=20.0)
         try:
-            client = TripoClient(api_key=key, base_url=config.TRIPO_REGIONS.get(req.region),
-                                 timeout=20.0, allow_region_fallback=False)
-            try:
-                data = client.balance()
-            finally:
-                client.close()
-        except Exception as e:
-            from core.errors import TripoError
-
-            if isinstance(e, TripoError):
-                from core.errors import TripoConnectionError
-
-                if isinstance(e, TripoConnectionError):
-                    raise HTTPException(502, f"无法连接所选 Tripo 站点（{client.base_url}）") from e
-                raise HTTPException(400, f"所选 Tripo 站点未通过密钥验证：{e}") from e
-            raise HTTPException(502, "无法验证所选站点的 Tripo 密钥") from e
-        balance = float(data.get("balance") or 0)
-
-    config.set_api_key(key, req.region)
-    return {
-        "ok": True,
-        "mock": config.TRIPO_MOCK,
-        "has_key": bool(config.TRIPO_API_KEY),
-        "key_masked": _masked_key(),
-        "tripo_region": config.tripo_region(),
-        "balance": balance,
-    }
-
-
-class ProxyRequest(BaseModel):
-    proxy: str
+            data = client.balance()
+            return {"balance": float(data.get("balance") or 0)}
+        finally:
+            client.close()
+    except TripoConnectionError:
+        raise HTTPException(502, "无法连接所选 Tripo 站点，请检查服务器网络") from None
+    except TripoError:
+        raise HTTPException(400, "验证失败，请确认密钥有效且与所选 Tripo 站点一致") from None
+    except Exception:
+        raise HTTPException(502, "暂时无法验证 Tripo 密钥，请稍后重试") from None
 
 
 @app.get("/api/design/forest-background")
@@ -1538,20 +1550,6 @@ def forest_background():
     if not path.is_file():
         raise HTTPException(404, "未配置工作台背景图")
     return FileResponse(path)
-
-
-@app.post("/api/settings/proxy")
-def set_proxy(req: ProxyRequest):
-    """保存 TRIPO_PROXY（写入 .env 并即时生效）。空串清除，回退环境变量/系统代理。"""
-    proxy = req.proxy.strip()
-    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
-        raise HTTPException(400, "代理地址需以 http:// / https:// / socks5:// 开头")
-    config.set_proxy(proxy)
-    return {
-        "ok": True,
-        "proxy": config.TRIPO_PROXY or None,
-        "proxy_effective": config.resolve_proxy(),
-    }
 
 
 # 生产模式：npm run build 后由后端直接伺服前端

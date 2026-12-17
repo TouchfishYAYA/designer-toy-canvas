@@ -1,5 +1,7 @@
 /** 智能分割后端 API 客户端（/api 由 Vite 代理或同源后端伺服）。 */
 
+import { tripoFetch } from "./tripoSession";
+
 export interface PartInfo {
   name: string;
   vertices: number;
@@ -90,24 +92,21 @@ export interface ProjectSnapshot {
   credits: number;
 }
 
-export type TripoRegion = "cn" | "intl" | "custom";
-
 export interface Settings {
   mock: boolean;
-  has_key: boolean;
-  openai_ready: boolean;
-  smart_uv_ready?: boolean;
-  smart_uv_staging?: boolean;
-  key_masked: string | null;
-  tripo_region?: TripoRegion;
-  tripo_saved_regions?: TripoRegion[];
-  balance?: number | null;
-  proxy?: string | null;
-  proxy_effective?: string | null;
+  chat_model: string;
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
+function request<T>(url: string, init?: RequestInit): Promise<T> {
+  return parseResponse(fetch(url, init));
+}
+
+function tripoRequest<T>(url: string, init: RequestInit): Promise<T> {
+  return parseResponse(tripoFetch(url, init));
+}
+
+async function parseResponse<T>(pending: Promise<Response>): Promise<T> {
+  const resp = await pending;
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
@@ -161,13 +160,13 @@ export async function createProject(
   fd.append("generate_only", String(options.generateOnly ?? false));
   fd.append("texture_pbr", String(options.texturePbr ?? true));
   fd.append("texture_quality", options.textureQuality ?? "detailed");
-  const result = await request<{ project_id: string }>("/api/projects", { method: "POST", body: fd });
+  const result = await tripoRequest<{ project_id: string }>("/api/projects", { method: "POST", body: fd });
   return result.project_id;
 }
 
 /** 重新智能分割：换提示词/粒度，对同一基模重分割。 */
 export async function resegmentProject(projectId: string, options: SegmentOptions): Promise<void> {
-  await request(`/api/projects/${projectId}/resegment`, {
+  await tripoRequest(`/api/projects/${projectId}/resegment`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ hint: options.hint ?? null, granularity: options.granularity }),
@@ -175,11 +174,11 @@ export async function resegmentProject(projectId: string, options: SegmentOption
 }
 
 export async function completeProject(projectId: string): Promise<void> {
-  await request(`/api/projects/${projectId}/complete`, { method: "POST" });
+  await tripoRequest(`/api/projects/${projectId}/complete`, { method: "POST" });
 }
 
 export async function retryParts(projectId: string, partNames: string[]): Promise<void> {
-  await request(`/api/projects/${projectId}/retry`, {
+  await tripoRequest(`/api/projects/${projectId}/retry`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ part_names: partNames }),
@@ -187,7 +186,7 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
 }
 
 export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: SuperViewSource = "ai", prompt = ""): Promise<void> {
-  await request(`/api/projects/${project.id}/super-complete`, {
+  await tripoRequest(`/api/projects/${project.id}/super-complete`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource, prompt }),
   });
@@ -241,7 +240,7 @@ export const getProject = (projectId: string, signal?: AbortSignal): Promise<Pro
   request(`/api/projects/${projectId}`, { signal });
 
 export type TaskRecord = Pick<ProjectSnapshot, "id" | "stage" | "status" | "progress" | "message"> & {
-  updated: number; output: "base" | "model" | "image"; stopping: boolean; has_input: boolean;
+  updated: number; output: "base" | "model" | "image" | "front" | "back"; stopping: boolean; has_input: boolean;
 };
 
 export const recentProjects = (): Promise<TaskRecord[]> => request("/api/projects");
@@ -271,7 +270,7 @@ export type CanvasAction =
 export function instructCanvas(
   projectId: string, message: string, parts: { name: string; label: string }[], selection: string[],
 ): Promise<CanvasAction> {
-  return request(`/api/projects/${projectId}/canvas-agent`, {
+  return tripoRequest(`/api/projects/${projectId}/canvas-agent`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, parts, selection }),
@@ -281,12 +280,12 @@ export function instructCanvas(
 export type WorkflowOperation =
   | { action: "add"; id: string; kind: string; values: Record<string, string> }
   | { action: "configure"; id: string; values: Record<string, string> }
-  | { action: "connect"; source: string; target: string };
+  | { action: "connect"; source: string; target: string; slot?: string };
 export type WorkflowPlan = { message: string; operations: WorkflowOperation[] };
 
 export function planWorkflow(message: string, nodes: { id: string; kind: string }[],
-  edges: { source: string; target: string }[], catalog: Record<string, unknown>): Promise<WorkflowPlan> {
-  return request("/api/workflow-agent", {
+  edges: { source: string; target: string; slot?: string }[], catalog: Record<string, unknown>): Promise<WorkflowPlan> {
+  return tripoRequest("/api/workflow-agent", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, nodes, edges, catalog }),
   });
@@ -314,8 +313,31 @@ export async function createImageMask(image: File, message: string): Promise<str
   const body = new FormData();
   body.append("image", image);
   body.append("message", message);
-  const response = await request<{ project_id: string }>("/api/image-mask", { method: "POST", body });
+  const response = await tripoRequest<{ project_id: string }>("/api/image-mask", { method: "POST", body });
   return response.project_id;
+}
+
+export async function createPoseView(side: "front" | "back", appearance: File, guide: File, analyze: boolean) {
+  const body = new FormData();
+  body.append("appearance", appearance);
+  body.append("guide", guide);
+  body.append("analyze", String(analyze));
+  return (await tripoRequest<{ project_id: string }>(`/api/pose/views/${side}`, { method: "POST", body })).project_id;
+}
+
+export async function readPoseView(id: string, side: string): Promise<File> {
+  const response = await fetch(`/api/projects/${id}/view`);
+  if (!response.ok) throw new Error("无法读取生成的角色视图");
+  return new File([await response.blob()], side + ".png", { type: "image/png" });
+}
+
+export async function createMultiview(front: File, back: File, faces: number) {
+  const body = new FormData();
+  body.append("front", front);
+  body.append("back", back);
+  body.append("face_limit", String(faces));
+  body.append("confirmed", "true");
+  return (await tripoRequest<{ project_id: string }>("/api/pose/multiview", { method: "POST", body })).project_id;
 }
 
 export async function readMaskCandidate(id: string, candidate: number): Promise<File> {
@@ -340,7 +362,7 @@ export async function smartUvProject(
   projectId: string,
   bake?: boolean,
 ): Promise<void> {
-  await request(`/api/projects/${projectId}/smart-uv`, {
+  await tripoRequest(`/api/projects/${projectId}/smart-uv`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ bake: bake ?? null }),
@@ -352,7 +374,7 @@ export async function textureProject(
   projectId: string,
   options: TextureOptions,
 ): Promise<void> {
-  await request(`/api/projects/${projectId}/texture`, {
+  await tripoRequest(`/api/projects/${projectId}/texture`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pbr: options.pbr, texture_quality: options.quality }),
@@ -365,7 +387,7 @@ export async function maskChat(
   message: string,
   retry = false,
 ): Promise<void> {
-  await request(`/api/projects/${projectId}/mask-chat`, {
+  await tripoRequest(`/api/projects/${projectId}/mask-chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, retry }),
@@ -374,11 +396,11 @@ export async function maskChat(
 
 /** 用最新 Mask 候选作 ref_image 重新分割当前基模。 */
 export async function segmentWithMask(projectId: string): Promise<void> {
-  await request(`/api/projects/${projectId}/segment-with-mask`, { method: "POST" });
+  await tripoRequest(`/api/projects/${projectId}/segment-with-mask`, { method: "POST" });
 }
 
 export async function segmentWithUploadedMask(projectId: string): Promise<void> {
-  await request(`/api/projects/${projectId}/segment-uploaded-mask`, { method: "POST" });
+  await tripoRequest(`/api/projects/${projectId}/segment-uploaded-mask`, { method: "POST" });
 }
 
 /** 导出并触发浏览器下载；返回可选的服务端警告文案。 */
@@ -389,7 +411,8 @@ export async function exportAndDownload(
   partName?: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const resp = await fetch(`/api/projects/${projectId}/export`, {
+  const send = format === "fbx" ? tripoFetch : fetch;
+  const resp = await send(`/api/projects/${projectId}/export`, {
     method: "POST",
     signal,
     headers: { "Content-Type": "application/json" },
@@ -418,17 +441,3 @@ export async function exportAndDownload(
 }
 
 export const getSettings = (): Promise<Settings> => request("/api/settings");
-
-export const saveApiKey = (apiKey: string, region?: Exclude<TripoRegion, "custom">): Promise<Settings & { ok: boolean }> =>
-  request("/api/settings/api-key", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ api_key: apiKey, verify: true, region }),
-  });
-
-export const saveProxy = (proxy: string): Promise<Settings & { ok: boolean }> =>
-  request("/api/settings/proxy", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ proxy }),
-  });

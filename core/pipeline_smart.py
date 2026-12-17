@@ -41,7 +41,7 @@ DEFAULT_LOW_FACE_LIMIT = 10_000
 DEFAULT_HIGH_FACE_LIMIT = 100_000
 
 # 对话调 Mask 两段式：
-# OpenAI 官方视觉对话 → 英文部件标签；Tripo banana_pro image-to-image → 纯色 Mask。
+# Tripo 视觉对话 → 英文部件标签；Tripo banana_pro image-to-image → 纯色 Mask。
 MASK_IMAGE_MODEL = "banana_pro"
 MASK_IMAGE_SIZE = "2048x2048"
 MASK_PROMPT_HEAD = (
@@ -140,22 +140,6 @@ def make_client():
         return MockTripoClient()
     from .tripo_client import TripoClient
 
-    return TripoClient()
-
-
-def make_uv_client():
-    """智能 UV 客户端：有测试服 Key 时走 openapi-staging（uv_test 已跑通的路径）。"""
-    if config.TRIPO_MOCK:
-        from .mock import MockTripoClient
-
-        return MockTripoClient()
-    from .tripo_client import TripoClient
-
-    if config.TRIPO_INTL_STAGING_API_KEY:
-        return TripoClient(
-            api_key=config.TRIPO_INTL_STAGING_API_KEY,
-            base_url=config.TRIPO_STAGING_BASE_URL,
-        )
     return TripoClient()
 
 
@@ -296,6 +280,7 @@ def run_generate_base(
     *,
     client=None,
     standalone: bool = False,
+    back_path: Path | None = None,
 ) -> dict:
     """生成并保存可供多个分割轮次复用的基模。"""
     opts = _resolve_options(options)
@@ -318,9 +303,18 @@ def run_generate_base(
         controls["auto_size"] = True
     if opts.model_quality == "high" and opts.geometry_quality != "standard":
         controls["geometry_quality"] = opts.geometry_quality
-    task_id = client.image_to_model(
-        image_token, model=gen_model, texture=False, pbr=False, face_limit=int(opts.face_limit), **controls,
-    )
+    if back_path is not None:
+        back_token = client.upload_file(back_path)
+        label = "Tripo 前后视图建模"
+        progress("generate", 5, label)
+        task_id = client.multiview_to_model(
+            [{"front": image_token}, {"back": back_token}], model=gen_model,
+            texture=True, pbr=True, export_uv=True, face_limit=int(opts.face_limit), **controls,
+        )
+    else:
+        task_id = client.image_to_model(
+            image_token, model=gen_model, texture=False, pbr=False, face_limit=int(opts.face_limit), **controls,
+        )
     # In a combined job the remaining progress belongs to segmentation.
     download_at = 95 if standalone else 38
     task = client.wait(task_id, _stage_progress(progress, "generate", 5, download_at, label), cancel_check)
@@ -331,6 +325,8 @@ def run_generate_base(
         credits=float(task.get("credits_consumed") or 0),
     )
     generation.update(controls)
+    if back_path is not None:
+        generation.update(back_image_path=str(back_path), multiview=True)
     manifest["credits"] = float(manifest.get("credits", 0.0)) + generation["credits"]
     _write_manifest(workdir, manifest)
     return generation
@@ -457,9 +453,9 @@ def run_mask_generate(
     edited_mask: Path | bytes | None = None,
     reference_image: Path | None = None,
 ) -> dict:
-    """OpenAI 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
+    """Tripo 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
 
-    每轮都把与模型视角对齐的基准图交给 OpenAI 视觉模型整理标签，再把同一张图、
+    每轮都把与模型视角对齐的基准图交给 Tripo 视觉模型整理标签，再把同一张图、
     标签和严格纯色规则交给 image-to-image。候选、标签与对话历史存 manifest。
     retry=True 表示重发上一条失败指令，不重复写入用户消息。
     """
@@ -509,7 +505,7 @@ def run_mask_generate(
     else:
         from . import llm
 
-        progress("mask", 3, "OpenAI 正在理解部件划分")
+        progress("mask", 3, "Tripo 正在理解部件划分")
         labels = llm.generate_segment_labels(
             base_image,
             granularity=granularity,
@@ -561,7 +557,7 @@ def run_mask_generate(
     entry: dict[str, Any] = {
         "role": "assistant",
         "text": (
-            f"OpenAI 识别部件：{labels}。已生成第 {index} 版 Mask；"
+            f"Tripo 识别部件：{labels}。已生成第 {index} 版 Mask；"
             "满意就点「用此 Mask 重新分割」，不满意请继续描述调整。"
         ),
         "candidate": index,
@@ -653,7 +649,7 @@ def run_mask_segment_round(
         candidate_labels = candidate.get("labels")
         if not candidate_labels:
             text = candidate.get("text", "")
-            prefix = "OpenAI 识别部件："
+            prefix = "OpenAI 识别部件：" if text.startswith("OpenAI ") else "Tripo 识别部件："
             candidate_labels = text.removeprefix(prefix).split("。已生成第", 1)[0] if text.startswith(prefix) else chat.get("labels")
         label_colors = candidate.get("label_colors", {})
     mask_path = Path(mask_path)
@@ -718,7 +714,7 @@ def run_mask_segment_round(
         granularity=None,
         task_id=task_id,
         seg_task_id=task_id,  # mesh/complete 的 input 直接用 mesh/segment 任务 id
-        # 对话候选优先用 OpenAI 标签；直接上传的 Mask 接收网格分割返回标签（若有）。
+        # 对话候选优先用 Tripo 标签；直接上传的 Mask 接收网格分割返回标签（若有）。
         prompt=candidate_labels or output.get("prompt"),
         segment_glb=str(segment_glb),
         viewer_glb=str(viewer_glb),
@@ -890,7 +886,7 @@ def run_smart_uv(
 ) -> dict:
     """对照 E:\\uv_test 已跑通的链路：上传当前网格 → POST /mesh/uv → 下载重展结果。
 
-    有 TRIPO_INTL_STAGING_API_KEY 时走国际测试服（正式环境该接口常 404）。
+    使用当前浏览器选择的正式站点，具体能力取决于账号和站点。
     默认 bake=False（分割后还没有可贴的原贴图）；目标上已有 textured.glb 时改为烘焙。
     """
     workdir = Path(workdir)
@@ -907,7 +903,7 @@ def run_smart_uv(
     if bake is None:
         bake = bool(target.get("textured_glb") and Path(target["textured_glb"]).is_file())
 
-    client = client or make_uv_client()
+    client = client or make_client()
     progress("uv", 4, "上传模型做智能 UV")
     token = client.upload_file(source_glb)
     progress("uv", 12, "智能重展 UV")

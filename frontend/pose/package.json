@@ -1,0 +1,12 @@
+{
+  "name": "workbench-pose-editor",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "fflate": "0.8.3",
+    "three": "0.185.1"
+  },
+  "devDependencies": {
+    "@types/three": "~0.185.0"
+  }
+}

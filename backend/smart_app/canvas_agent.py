@@ -125,11 +125,10 @@ def plan(message: str, context: dict) -> CanvasAction:
             return PartsAction(action=action, names=context["selection"])
         return ReplyAction(
             action="reply",
-            message="可输入「展开到 60%」「显示网格线」「隔离当前部件」或「补全模型」。自由描述需配置 OpenAI 并关闭 Mock 模式。",
+            message="可输入「展开到 60%」「显示网格线」「隔离当前部件」或「补全模型」。自由描述需在「连接设置」验证 Tripo API Key 并关闭 Mock 模式。",
         )
 
     raw = llm.chat_completion({
-        "model": config.OPENAI_MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps({"request": message, "canvas": context}, ensure_ascii=False)},

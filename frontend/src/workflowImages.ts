@@ -1,6 +1,6 @@
 import type { NodeOutput } from "./workflowNodes";
 
-type ImageOutput = Extract<NodeOutput, { port: "image" }>;
+export type LocalOutput = Extract<NodeOutput, { port: "image" | "rig" | "posed" }>;
 
 // File objects cannot be serialized into the canvas JSON. Keep their bytes in
 // the browser, including any edits made to a generated Mask.
@@ -23,6 +23,6 @@ async function imageStore<T>(mode: IDBTransactionMode, op: (store: IDBObjectStor
   }
 }
 
-export const loadImage = (key: string): Promise<ImageOutput | undefined> => imageStore("readonly", store => store.get(key));
-export const saveImage = (key: string, value: ImageOutput) => imageStore("readwrite", store => store.put(value, key));
+export const loadImage = (key: string): Promise<LocalOutput | undefined> => imageStore("readonly", store => store.get(key));
+export const saveImage = (key: string, value: LocalOutput) => imageStore("readwrite", store => store.put(value, key));
 export const deleteImage = (key: string) => imageStore("readwrite", store => store.delete(key));

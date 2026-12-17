@@ -30,17 +30,9 @@ python3 --version
 
 ## 三、填 API Key
 
-启动后点页面**左上角徽标**，把 Tripo API Key 填进去保存，显示「Tripo 已连接」就能开始。Key 会写入包内的 `.env`，下次启动自动带上。
+打开「连接设置」，选择国内站或国际站，通过「前往 Tripo 控制台」获取对应站点的 API Key，填写后点「验证并连接」。建模、画布 Agent 和对话调 Mask 共用这一个密钥。
 
-Key 在 <https://platform.tripo3d.ai> 的「API 密钥」页创建。
-
-想用「对话调 Mask」，还需要用文本编辑器打开文件夹里的 `.env`，填写 OpenAI 官方配置（这一项没有界面入口）：
-
-```text
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_API_KEY=你的 OpenAI Key
-OPENAI_MODEL=gpt-5.5
-```
+默认刷新后需重新输入，勾选「刷新后保留密钥」会把密钥写入标签页的会话存储。共用设备请勿勾选，用完后请点「清除全部密钥」。调用时密钥经过后端，工作台不会把密钥写入 `.env`。
 
 ## 四、可能遇到的两件事
 

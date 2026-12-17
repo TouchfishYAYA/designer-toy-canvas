@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>图片摆姿态</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main id="studio">
+    <aside class="sources">
+      <section>
+        <h2>角色模型</h2>
+        <div class="model-row"><span id="model-name">标准人偶</span><button id="default" hidden>换回人偶</button></div>
+        <input type="file" id="model" accept=".glb,.fbx" hidden>
+        <button id="import">导入绑骨 GLB / FBX</button>
+        <p>仅在本机编辑，需双足骨架和内嵌贴图。</p>
+      </section>
+      <section>
+        <div id="photo"></div>
+        <details id="crop" hidden>
+          <summary>裁剪动作图</summary>
+          <canvas id="cropped" width="512" height="512"></canvas>
+          <div id="margins"></div>
+        </details>
+        <label for="profile">拟合比例</label>
+        <select id="profile"><option value="human">标准人体</option><option value="cartoon">卡通短肢</option></select>
+        <button id="detect" class="accent" disabled>识别并应用姿态</button>
+        <p>本机自动识别真人或卡通角色。单图深度为估算，请从侧面检查。</p>
+        <figure hidden id="overlay"><img alt="识别关节点" id="detected"><figcaption id="report"></figcaption></figure>
+      </section>
+    </aside>
+    <div class="viewport">
+      <nav aria-label="相机取景">
+        <button data-view="front">正</button><button data-view="back">背</button>
+        <button data-view="left">左</button><button data-view="right">右</button>
+        <button data-view="top">顶</button><button id="frame">全身取景</button>
+      </nav>
+      <div class="stage">
+        <canvas id="canvas" aria-label="三维骨骼编辑区"></canvas>
+        <span id="axis-hint" hidden></span>
+      </div>
+      <div class="feedback">
+        <p id="status" role="status">正在加载三维编辑器…</p>
+        <p id="notes"></p>
+      </div>
+    </div>
+    <aside class="tools">
+      <section>
+        <h2>关节编辑</h2>
+        <select id="joint" aria-label="选择关节"></select>
+        <div class="row"><button id="move">移动</button><button id="rotate">旋转</button></div>
+        <p id="help">点选关节，拖动空白区域旋转视角。</p>
+        <div class="row"><button id="pin">固定位置</button><button id="reset">重置关节</button></div>
+        <p id="pins"></p>
+      </section>
+      <section>
+        <h2>姿态调整</h2>
+        <div class="row"><button id="undo" title="Ctrl / ⌘ + Z">撤销</button><button id="redo" title="Ctrl / ⌘ + Shift + Z">重做</button></div>
+        <div class="row"><button id="mirror">左右镜像</button><button id="baseline">恢复识别</button></div>
+      </section>
+      <section>
+        <h2>取景与输出</h2>
+        <div class="row"><button id="png">截图 PNG</button><button id="export">导出 GLB</button></div>
+        <button class="accent" id="confirm">确认并输出姿态图</button>
+        <p>输出 1024 × 1536 黑底图，不含控制器。确认后更新下游输入。</p>
+        <figure id="last" hidden><img id="snapshot" alt="上次确认的姿态图">
+          <div class="row"><button id="camera">恢复镜头</button><button id="restore">恢复画面</button></div>
+        </figure>
+      </section>
+    </aside>
+  </main>
+  <script type="module" src="./app.ts"></script>
+</body>
+</html>

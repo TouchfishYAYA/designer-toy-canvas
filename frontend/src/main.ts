@@ -17,8 +17,6 @@ import {
   superComplete,
   applySuperResult,
   superArtifactUrl,
-  saveApiKey,
-  saveProxy,
   segmentWithMask,
   subscribeProject,
   smartUvProject,
@@ -31,6 +29,7 @@ import {
   type SegmentRound,
   type SuperPlacement,
 } from "./api";
+import { clearTripo, connection, verifyTripo, type TripoRegion } from "./tripoSession";
 import { Viewer } from "./Viewer";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { resolveParts, type PreviewRequest } from "./workflowNodes";
@@ -115,7 +114,6 @@ let recolorNonce = 0;
 let renderedLabels = "";
 const chipParts = new Map<HTMLButtonElement, string[]>();
 let hasKey = false;
-let hasOpenAI = false;
 
 type WorkbenchPhase = "create" | "forging" | "explore" | "finish";
 
@@ -357,7 +355,7 @@ function friendlyFailure(raw: string | null | undefined): {
   if (/ConnectTimeout|ConnectError|无法连接 Tripo|主域名不可达/i.test(text)) {
     return {
       title: "连不上 Tripo",
-      detail: "网络到 Tripo 不通。打开代理或填写本机代理地址后再试。",
+      detail: "请检查 Tripo 站点和工作台服务器的网络设置。",
       action: "network",
       actionLabel: "检查网络",
     };
@@ -365,7 +363,7 @@ function friendlyFailure(raw: string | null | undefined): {
   if (/Invalid API key|密钥/i.test(text)) {
     return {
       title: "API Key 无效",
-      detail: "请在左上角重新填写对应站点的 Tripo Key。",
+      detail: "请在连接设置中重新验证所选站点的密钥。",
       action: "network",
       actionLabel: "更新密钥",
     };
@@ -1133,8 +1131,8 @@ const maskChatApply = $<HTMLButtonElement>("mask-chat-apply");
 let maskChatKey = "";
 
 maskChatBtn.addEventListener("click", () => {
-  if (!hasOpenAI) {
-    toast("对话调 Mask 需要先在 .env 配置 OPENAI_API_KEY");
+  if (!hasKey) {
+    openSettings();
     return;
   }
   refinePop.hidden = true;
@@ -1367,98 +1365,112 @@ document.addEventListener("keydown", (e) => {
 
 // ---------------- API Key 设置 ----------------
 
-const settingsOverlay = $("settings-overlay");
+const settingsOverlay = $<HTMLDialogElement>("settings-overlay");
 document.body.append(settingsOverlay);
 const keyBadge = $<HTMLButtonElement>("key-badge");
 const settingsStatus = $("settings-status");
-const proxyInput = $<HTMLInputElement>("proxy-input");
+const connectionState = $("connection-state");
+const rememberKey = $<HTMLInputElement>("remember-tripo");
 const regionInput = $<HTMLSelectElement>("tripo-region");
 const keyInput = $<HTMLInputElement>("api-key-input");
 const settingsSave = $<HTMLButtonElement>("settings-save");
-let activeTripoRegion = "custom";
-let savedTripoRegions: string[] = [];
+const settingsClear = $<HTMLButtonElement>("settings-clear");
+const selectedRegion = (): TripoRegion => regionInput.value === "intl" ? "intl" : "cn";
+let verification: AbortController | undefined;
+let mockMode = false;
 
 function updateRegionFields(): void {
-  const region = regionInput.value;
+  const region = selectedRegion();
   const domain = region === "cn" ? "tripo3d.com" : "tripo3d.ai";
   $<HTMLAnchorElement>("tripo-console-link").href = `https://developers.${domain}/en/keys`;
-  keyInput.placeholder = savedTripoRegions.includes(region) ? "留空使用本机已保存的密钥" : "输入所选站点的正式 API Key";
+  const state = connection(region);
+  keyInput.value = "";
+  keyInput.placeholder = state.connected ? "留空可沿用此站点的密钥" : "输入所选站点的 API Key";
+  rememberKey.checked = state.remember;
+  settingsClear.hidden = !state.any;
+  settingsStatus.textContent = "";
+  settingsStatus.classList.remove("error");
 }
 
-regionInput.addEventListener("change", updateRegionFields);
+function updateConnection(): void {
+  const state = connection();
+  hasKey = state.connected || mockMode;
+  const site = state.region === "intl" ? "国际站" : "国内站";
+  keyBadge.textContent = mockMode ? "本地演示模式" : state.connected ? "Tripo " + site : "设置 API Key";
+  keyBadge.classList.toggle("ok", hasKey);
+  connectionState.textContent = mockMode ? "本地演示模式" : state.connected ? site + "已连接" : "未连接";
+  connectionState.classList.toggle("ok", hasKey);
+  maskChatBtn.title = hasKey ? "使用 Tripo 识别部件并生成 Mask" : "请先连接 Tripo";
+  settingsSave.disabled = mockMode || Boolean(verification);
+}
 
 async function refreshSettings(): Promise<void> {
   try {
     const settings = await getSettings();
-    activeTripoRegion = settings.tripo_region ?? "custom";
-    savedTripoRegions = settings.tripo_saved_regions ?? [];
-    regionInput.value = activeTripoRegion;
-    updateRegionFields();
-    hasKey = settings.has_key || settings.mock;
-    hasOpenAI = settings.openai_ready || settings.mock;
-    maskChatBtn.title = hasOpenAI
-      ? "OpenAI 对话理解 + Tripo banana_pro 生成 Mask"
-      : "需在 .env 配置 OPENAI_API_KEY";
-    keyBadge.textContent = settings.mock
-      ? "本地演示模式"
-      : settings.has_key
-        ? (activeTripoRegion === "intl" ? "Tripo 国际站" : activeTripoRegion === "cn" ? "Tripo 国内站" : "Tripo 已连接")
-        : "设置 API Key";
-    keyBadge.classList.toggle("ok", hasKey);
-    proxyInput.value = settings.proxy ?? "";
-    proxyInput.placeholder = settings.proxy_effective
-      ? `当前生效：${settings.proxy_effective}`
-      : "http://127.0.0.1:7890";
+    mockMode = settings.mock;
+    $("chat-model-row").hidden = mockMode || !settings.chat_model;
+    $("chat-model").textContent = settings.chat_model === "gpt-6-astra" ? "GPT-6 Astra" : settings.chat_model;
+    updateConnection();
   } catch {
-    keyBadge.textContent = "后端未连接";
+    $("chat-model-row").hidden = true;
+    keyBadge.textContent = connectionState.textContent = "后端未连接";
     keyBadge.classList.remove("ok");
+    connectionState.classList.remove("ok");
     hasKey = false;
-    hasOpenAI = false;
   }
 }
 
 function openSettings(): void {
-  settingsOverlay.hidden = false;
-  settingsStatus.textContent = "";
+  regionInput.value = connection().region;
+  updateRegionFields();
+  updateConnection();
+  settingsOverlay.showModal();
   void refreshSettings();
-  regionInput.focus();
 }
 
+regionInput.addEventListener("change", updateRegionFields);
 keyBadge.addEventListener("click", openSettings);
-$("settings-close").addEventListener("click", () => {
+$("settings-close").addEventListener("click", () => settingsOverlay.close());
+settingsOverlay.addEventListener("close", () => {
+  verification?.abort();
   keyInput.value = "";
-  settingsOverlay.hidden = true;
 });
-settingsSave.addEventListener("click", () => void (async () => {
-  const region = regionInput.value;
-  const key = keyInput.value.trim();
-  const switching = region !== activeTripoRegion;
-  if (switching && !key && !savedTripoRegions.includes(region)) {
-    settingsStatus.textContent = "请填写所选站点的正式 Tripo API Key。";
-    keyInput.focus();
-    return;
-  }
-  settingsSave.disabled = true;
-  settingsStatus.textContent = "验证中…";
+settingsClear.addEventListener("click", () => {
+  verification?.abort();
   try {
-    await saveProxy(proxyInput.value.trim());
-    if (key || switching) {
-      const result = await saveApiKey(key, region === "cn" || region === "intl" ? region : undefined);
-      settingsStatus.textContent = result.has_key
-        ? `已保存${result.balance != null ? ` · 余额 ${result.balance.toFixed(2)}` : ""}`
-        : "已清除密钥";
-      keyInput.value = "";
-    } else {
-      settingsStatus.textContent = "代理已保存";
-    }
-    await refreshSettings();
-    if (hasKey) setTimeout(() => (settingsOverlay.hidden = true), 900);
+    clearTripo();
+    updateRegionFields();
+    settingsStatus.textContent = "本标签页的密钥已清除。已提交的任务仍会继续。";
   } catch (error) {
-    settingsStatus.textContent = error instanceof Error ? error.message : String(error);
-  } finally {
-    settingsSave.disabled = false;
+    settingsStatus.classList.add("error");
+    settingsStatus.textContent = String(error);
   }
-})());
+  updateConnection();
+});
+
+async function connectTripo() {
+  if (verification || mockMode) return;
+  const request = verification = new AbortController();
+  settingsSave.disabled = regionInput.disabled = keyInput.disabled = rememberKey.disabled = true;
+  settingsStatus.classList.remove("error");
+  settingsStatus.textContent = "正在验证 Tripo 密钥…";
+  try {
+    const balance = await verifyTripo(selectedRegion(), keyInput.value, rememberKey.checked, request.signal);
+    updateRegionFields();
+    settingsStatus.textContent = `验证成功 · 余额 ${balance.toFixed(2)} 积分 · ${rememberKey.checked ? "刷新后保留" : "刷新后需重新输入"}`;
+  } catch (error) {
+    if (!request.signal.aborted) {
+      settingsStatus.classList.add("error");
+      settingsStatus.textContent = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    verification = undefined;
+    regionInput.disabled = keyInput.disabled = rememberKey.disabled = false;
+    updateConnection();
+  }
+}
+keyInput.addEventListener("keydown", e => { if (e.key === "Enter") void connectTripo(); });
+settingsSave.addEventListener("click", () => void connectTripo());
 
 // ---------------- 启动 ----------------
 

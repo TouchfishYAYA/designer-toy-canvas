@@ -1,0 +1,14 @@
+*
+!requirements.txt
+!requirements-pose.txt
+!core/
+!backend/
+!scripts/
+!frontend/
+**/node_modules
+**/*.pt
+frontend/dist
+**/__pycache__
+**/*.pyc
+**/.env*
+**/.DS_Store

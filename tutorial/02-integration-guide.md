@@ -8,8 +8,8 @@
 
 建议集成方直接复用：
 
-- `core/tripo_client.py`：Tripo 请求、轮询、下载、代理和域名回退；
-- `core/chatseg.py`：对话式 Mask 会话；
+- `core/tripo_client.py`：Tripo 请求、轮询、下载、代理和按站点鉴权；
+- `core/llm.py`：Tripo 对话和图片分析；
 - `core/pipeline_smart.py`：生成、分割、补全、贴图和 manifest；
 - `core/mesh_ops.py`：部件、顶点色和分离偏移；
 - `core/exporters.py`：GLB、OBJ、FBX 导出。

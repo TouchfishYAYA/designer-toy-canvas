@@ -21,70 +21,25 @@ CancelCheck = Callable[[], bool]
 PRESIGNED_FORMATS = {"glb", "gltf", "fbx", "obj", "stl", "3mf", "usdz", "jpeg", "jpg", "png", "webp", "bmp", "tiff"}
 UPLOAD_TIMEOUT = httpx.Timeout(25.0, connect=8.0)
 
-PROXY_SUGGESTION = (
-    "已自动尝试 openapi.tripo3d.ai / openapi.tripo3d.com 双域名仍失败。"
-    "请检查网络；可在左上角徽标里填写本机代理 "
-    "（如 http://127.0.0.1:7890），或开启 Clash「系统代理」后重试。"
-)
-
-KEY_DOMAIN_SUGGESTION = (
-    "当前网络到主域名不通，备用域名又不接受此密钥（.ai / .com 密钥不通用）。"
-    "请开代理后访问主域名，或换对应站点的 API Key。"
-)
-
-# 国际站 .ai 与国内站 .com 互为备用域名；自定义 TRIPO_BASE_URL 则不回退
-_ALT_HOSTS = {
-    "openapi.tripo3d.ai": "openapi.tripo3d.com",
-    "openapi.tripo3d.com": "openapi.tripo3d.ai",
-}
-
-
-def _swap_host(base_url: str) -> str | None:
-    parsed = httpx.URL(base_url)
-    alt = _ALT_HOSTS.get(parsed.host)
-    return str(parsed.copy_with(host=alt)) if alt else None
-
-
 def _connect_error(exc: httpx.TransportError) -> TripoConnectionError:
     return TripoConnectionError(
-        f"无法连接 Tripo（{type(exc).__name__}）", suggestion=PROXY_SUGGESTION
+        f"无法连接 Tripo（{type(exc).__name__}）", suggestion="请检查所选站点、服务端网络和代理"
     )
 
 
-def _rejects_key(resp: httpx.Response) -> bool:
-    """备用域名是否因密钥不属于该站点而拒绝（.ai 与 .com 的 Key 不通用）。"""
-    if resp.status_code in (401, 403):
-        return True
-    try:
-        return resp.json().get("code") == 2  # Invalid API key
-    except ValueError:
-        return False
-
-
 class TripoClient:
-    def __init__(
-        self,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: float = 120.0,
-        allow_region_fallback: bool = True,
-    ):
-        configured_url, configured_key = config.tripo_credentials()
-        self.api_key = api_key or configured_key
-        self.base_url = (base_url or configured_url).rstrip("/")
+    def __init__(self, timeout: float = 120.0):
+        session = config.tripo_session()
+        self.api_key = session.key
+        self.base_url = session.base_url
         if not self.api_key:
-            raise TripoError(
-                "缺少 TRIPO_API_KEY",
-                suggestion="点击页面左上角徽标设置 API Key",
-            )
-        # 连接超时单独收短：主域名不通时尽快切备用域名，避免卡在 120s 的 ConnectTimeout。
-        # 代理优先级：TRIPO_PROXY > 环境变量（trust_env 由 httpx 读）> 注册表系统代理 > 直连
+            raise TripoError("请在「连接设置」中验证 Tripo API Key")
         self._http = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=8.0),
             trust_env=True,
             proxy=config.resolve_proxy(),
+            follow_redirects=False,
         )
-        self._fallback_base = _swap_host(self.base_url) if allow_region_fallback else None
 
     def close(self) -> None:
         self._http.close()
@@ -95,33 +50,13 @@ class TripoClient:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        """向 API 域名发请求；连接失败时自动切到备用域名（.ai ↔ .com）重试一次。
-
-        仅当备用域名同时可达且认可本密钥，才在本会话内粘性切换。两站密钥不通用，
-        若备用域名以「密钥无效」拒绝，真正的故障是网络，按连接错误上报——否则会
-        粘在错误的域名上，把后续每一次调用都变成误导性的 Invalid API key。
-        """
+        # 用户选择的站点是唯一允许接收此密钥的域名。
         try:
             return self._http.request(
                 method, f"{self.base_url}{path}", headers=self._headers(), **kwargs
             )
         except httpx.TransportError as exc:
-            if not self._fallback_base:
-                raise _connect_error(exc) from exc
-            try:
-                resp = self._http.request(
-                    method, f"{self._fallback_base}{path}", headers=self._headers(), **kwargs
-                )
-            except httpx.TransportError as exc2:
-                raise _connect_error(exc2) from exc2
-            if _rejects_key(resp):
-                raise TripoConnectionError(
-                    "主域名不可达，备用域名拒绝此密钥",
-                    suggestion=KEY_DOMAIN_SUGGESTION,
-                ) from exc
-            # 备用域名可用：本会话粘性切换，后续请求不再先撞死主域名。
-            self.base_url, self._fallback_base = self._fallback_base, self.base_url
-            return resp
+            raise _connect_error(exc) from exc
 
     def _unwrap(self, resp: httpx.Response) -> dict:
         try:
@@ -129,13 +64,12 @@ class TripoClient:
         except ValueError:
             raise TripoError(
                 f"Tripo 返回非 JSON（HTTP {resp.status_code}）",
-                suggestion=resp.text[:200],
             )
         if payload.get("code", -1) != 0:
             raise TripoError(
-                payload.get("message", "未知错误"),
+                config.tripo_session().redact(str(payload.get("message") or "未知错误")),
                 code=payload.get("code"),
-                suggestion=payload.get("suggestion"),
+                suggestion=config.tripo_session().redact(str(payload.get("suggestion") or "")),
             )
         return payload.get("data", {})
 

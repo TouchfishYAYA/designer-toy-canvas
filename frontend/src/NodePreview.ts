@@ -239,6 +239,15 @@ export class NodePreview {
     }
 
     try {
+      if ("model" in result) {
+        this.imageUrl = URL.createObjectURL(result.model);
+        this.status.textContent = result.report ?? result.model.name;
+        this.viewport.hidden = false;
+        const viewer = this.viewer ??= new Viewer(this.viewport);
+        viewer.onSelect = () => {};
+        await viewer.load(this.imageUrl);
+        return;
+      }
       const snap = await getProject(result.project);
       if (version !== this.version) return;
       const round = snap.rounds.find(({ name }) => name === snap.active_round);

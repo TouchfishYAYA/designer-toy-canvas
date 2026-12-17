@@ -1,6 +1,6 @@
 # 真实 API 链路与实现计划
 
-本文是项目当前唯一的链路基准。代码以 `core/tripo_client.py`、`core/chatseg.py`、`core/pipeline_smart.py` 和 `backend/smart_app/main.py` 为准。
+本文是项目当前唯一的链路基准。代码以 `core/tripo_client.py`、`core/llm.py`、`core/pipeline_smart.py` 和 `backend/smart_app/main.py` 为准。
 
 ## 1. 产品链路
 
@@ -17,11 +17,13 @@
   → 本地顶点色 / 分离预览 / GLB、OBJ、FBX 导出
 ```
 
-所有 Tripo 处理接口都是异步任务：创建任务得到 `task_id`，通过 `GET /v3/tasks/{task_id}` 轮询到 `success`，成功后立即下载临时 URL。
+Tripo 建模和图像生成使用异步任务。创建任务得到 `task_id`，通过 `GET /v3/tasks/{task_id}` 轮询到 `success`，成功后立即下载临时 URL。
 
 ## 2. 外部 API
 
-基础地址默认 `https://openapi.tripo3d.ai/v3`，失败时客户端在 `.ai` 与 `.com` 域名间回退。鉴权为 `Authorization: Bearer <TRIPO_API_KEY>`。
+国内站与国际站分别使用 `https://openapi.tripo3d.com/v3` 和 `https://openapi.tripo3d.ai/v3`。按用户选择的站点发送 `Authorization: Bearer <key>`，不跨站重试。浏览器请求工作台时还要传 `X-Tripo-Region`，取值为 `cn` 或 `intl`。验证入口为 `POST /api/settings/verify`，仅返回余额。密钥只在当次请求和关联后台任务中使用。
+
+画布 Agent、模型指令、Mask 标签和姿态增强分析使用所选站点的 [Tripo Chat Completions](https://developers.tripo3d.com/zh/docs/openai-compat-chat)。接口为 `POST /v3/openai/chat/completions`，使用同一把密钥。默认模型为 `gpt-6-astra`，可用 `TRIPO_CHAT_MODEL` 调整。响应直接读取 `choices[0].message.content`。图像按需压缩后以 data URL 传入，整个 JSON 请求不超过 4 MiB。
 
 ### 2.1 上传
 
@@ -95,7 +97,7 @@
 
 对话生成 Mask 使用两段式正式链路：
 
-1. `POST https://api.openai.com/v1/chat/completions`：OpenAI 视觉模型读取与
+1. `POST /v3/openai/chat/completions`：Tripo 视觉模型读取与
    3D 模型视角对齐的参考图、历史标签和累计用户指令，输出英文部件标签；
 2. `POST /v3/generation/image-to-image`：把同一参考图、严格纯色 Mask 提示词
    和标签交给 `banana_pro`，生成 2048×2048 PNG；
@@ -165,7 +167,7 @@ generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
 - `bake=false`：分割后尚未贴图时只重展 UV；
 - `bake=true`：已有贴图时把原贴图烘焙到新布局。
 
-该接口目前主要在国际测试服 `https://openapi-staging.tripo3d.ai/v3` 开放。配置 `TRIPO_INTL_STAGING_API_KEY` 后，工作台只把当前网格上传到测试服做 UV，生成 / 分割 / 贴图仍走正式环境。
+智能 UV 使用当前用户选择的正式站点和密钥。若该站点未开放此能力，请检查站点和账户权限。
 
 ### 2.7 生成贴图
 
@@ -251,7 +253,7 @@ exports/
 - 补全后随机顶点色与稳定 palette seed
 - Three.js 三维分离、部件点选、线框、辅助网格、平滑法线、可调 HDRI
 - GLB / OBJ / FBX，多部件、合并、单件和 ZIP 导出
-- 网络代理、双域名回退、任务轮询与本地持久化
+- 网络代理、按站点鉴权、任务轮询与本地持久化
 
 ### 上线前
 

@@ -1,10 +1,10 @@
 import {
-  applySuperResult, completeProject, createImageMask, createProject, exportAndDownload, forkProject, getProject, readMaskCandidate,
+  applySuperResult, completeProject, createImageMask, createProject, exportAndDownload, forkProject, getProject, readMaskCandidate, readPoseView,
   maskChat, mergeParts, recolorProject, resegmentProject, retryParts, segmentWithMask, segmentWithUploadedMask, smartUvProject,
   readProjectImage, superComplete, textureProject, type CanvasAction, type ModelQuality, type ProjectSnapshot, type SuperReference, type SuperViewSource,
 } from "./api";
 
-type Port = "image" | "base" | "model" | "mask" | "super";
+export type Port = "image" | "rig" | "posed" | "base" | "model" | "mask" | "super";
 type Field = {
   key: string;
   label: string;
@@ -16,6 +16,7 @@ type Definition = {
   title: string;
   group: string;
   input?: Port;
+  slots?: Record<string, { label: string; port: Port }>;
   additionalInputs?: readonly Port[];
   optionalInput?: boolean;
   output?: Port;
@@ -30,9 +31,28 @@ const file = (key: string, label: string): Field => ({ key, label, type: "file" 
 const parts = text("parts", "选择部件");
 const granularity = select("granularity", "分割粒度", "medium", "coarse", "fine");
 
-export const PORT_LABELS: Record<Port, string> = { image: "图像", base: "基模", model: "分割模型", mask: "Mask 候选", super: "超级补全" };
+export const PORT_LABELS: Record<Port, string> = { image: "图像", rig: "绑骨模型", posed: "可动模型", base: "基模", model: "分割模型", mask: "Mask 候选", super: "超级补全" };
+const imageSlot = (label: string) => ({ label, port: "image" as const });
 export const NODES = {
-  image: { title: "参考图", group: "输入", output: "image", fields: [file("image", "参考图"), file("mask", "分割图（可选）")] },
+  image: { title: "参考图", group: "输入", output: "image", fields: [file("image", "参考图"), file("mask", "分割图")] },
+  photo: { title: "图片输入", group: "输入", output: "image", fields: [
+    select("role", "图片用途", "通用图片", "动作图", "外观图", "前视图", "后视图"), file("image", "图片"),
+  ] },
+  rig: { title: "绑骨模型输入", group: "输入", output: "rig" },
+  pose: { title: "图片摆姿态", group: "姿态建模", output: "posed", slots: {
+    action: imageSlot("动作图"), rig: { port: "rig", label: "绑骨模型" },
+  }, fields: [select("profile", "拟合比例", "标准人体", "卡通短肢")] },
+  poseStudio: { title: "模型操作台", group: "姿态建模", input: "posed", additionalInputs: ["rig"], output: "image" },
+  front: { title: "生成前视图", group: "姿态建模", output: "image", slots: {
+    pose: imageSlot("姿态图"), appearance: imageSlot("外观图"),
+  }, fields: [select("analysis", "外观与动作分析", "标准生成", "Tripo 增强分析")] },
+  back: { title: "生成后视图", group: "姿态建模", output: "image", slots: {
+    front: imageSlot("前视图"), appearance: imageSlot("外观图"),
+  } },
+  multiview: { title: "Tripo 多视图建模", group: "姿态建模", output: "base", slots: {
+    front: imageSlot("前视图"), back: imageSlot("后视图"),
+  }, fields: [number("faces", "面数上限", "1500000")] },
+  poseLegacy: { title: "姿态编辑（旧版）", group: "姿态建模", input: "image", optionalInput: true, output: "image" },
   imageMask: { title: "图像生成 Mask", group: "建模", input: "image", output: "image", fields: [
     { ...text("message", "划分描述"), initial: "按要独立制作的前景部件划分，每个部件使用不同纯色，背景与前景分开。" },
   ] },
@@ -84,18 +104,28 @@ export const NODES = {
 
 export type NodeKind = keyof typeof NODES;
 export const definitions: Record<NodeKind, Definition> = NODES;
-export function acceptsInput(kind: NodeKind, port: Port | undefined): boolean {
-  const definition = definitions[kind];
-  return Boolean(port && (definition.input === port || definition.additionalInputs?.includes(port)));
+export function inputSlots(kind: NodeKind) {
+  const def = definitions[kind];
+  if (def.slots) return Object.entries(def.slots).map(([key, s]) => ({ key, label: s.label, ports: [s.port] }));
+  if (!def.input) return [];
+  const ports = [def.input, ...(def.additionalInputs ?? [])];
+  return [{ key: "input", label: ports.map(p => PORT_LABELS[p]).join(" / "), ports }];
+}
+export function acceptsInput(kind: NodeKind, port: Port | undefined, key?: string): boolean {
+  return !!port && inputSlots(kind).some(s => (!key || key === s.key) && s.ports.includes(port));
 }
 export type NodeValues = Record<string, string>;
+export type RigOutput = {
+  port: "rig" | "posed"; model: File; photo?: File; overlay?: Blob; report?: string; notices?: string[]; cartoon?: boolean; project?: never;
+};
 export type NodeOutput =
+  | RigOutput
   | { port: "image"; image: File; mask?: File; maskLabels?: Record<string, string>; project?: string }
   | { port: "base"; project: string }
   | { port: "model"; project: string }
   | { port: "mask"; project: string; candidate: number }
   | { port: "super"; project: string; result: string; results?: string[] };
-type ProjectOutput = Exclude<NodeOutput, { port: "image" }>;
+export type ProjectOutput = Exclude<NodeOutput, { port: "image" } | RigOutput>;
 export type PreviewRequest = { project: string; kind: "preview" | "previewBase" | "previewCurrentMask" | "previewMask" | "previewUv" | "previewSuper"; values: NodeValues; index?: number; result?: string };
 export type WorkflowHost = {
   preview(request: PreviewRequest): Promise<void>;
@@ -152,7 +182,10 @@ export async function resumeTask(kind: NodeKind, id: string, progress: NodeProgr
     const [reference, mask] = await Promise.all([image ?? readProjectImage(id), readMaskCandidate(id, index)]);
     return { port: "image", project: id, image: reference, mask, maskLabels: labels };
   }
-  if (kind === "generate" || kind === "baseProject") {
+  if (kind === "front" || kind === "back") {
+    return { port: "image", project: id, image: await readPoseView(id, kind) };
+  }
+  if (kind === "generate" || kind === "baseProject" || kind === "multiview") {
     if (!output.generation) throw new Error("项目没有可用基模");
     return { port: "base", project: id };
   }
@@ -215,7 +248,7 @@ export async function executeNode(
   host: WorkflowHost, progress: NodeProgress, task?: TaskControl,
 ): Promise<NodeOutput | undefined> {
   task?.signal.throwIfAborted();
-  if (kind === "image") {
+  if (kind === "image" || kind === "photo") {
     if (!files.image) throw new Error("请在节点参数中选择参考图");
     return { port: "image", image: files.image, mask: files.mask };
   }
@@ -246,7 +279,7 @@ export async function executeNode(
     task?.started(id);
     return resumeTask(kind, id, progress, task?.signal);
   }
-  if (!input || input.port === "image") throw new Error("请连接符合类型的上游节点");
+  if (!input || input.port === "image" || "model" in input) throw new Error("请连接符合类型的上游节点");
   return executeProjectNode(kind, values, input, host, progress, task);
 }
 

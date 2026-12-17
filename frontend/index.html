@@ -415,32 +415,40 @@
       </div>
 
       <!-- API Key / 网络设置 -->
-      <div id="settings-overlay" hidden>
+      <dialog id="settings-overlay" aria-labelledby="settings-title">
         <div class="settings-card">
-          <h2>连接设置</h2>
-          <p class="hint">
-            密钥保存在本机 .env。在
-            <a id="tripo-console-link" href="https://developers.tripo3d.ai/en/keys" target="_blank" rel="noreferrer">Tripo 控制台</a>
-            创建 API Key。
-          </p>
-          <label for="tripo-region">Tripo 站点</label>
+          <div class="row settings-heading">
+            <h2 id="settings-title">连接 Tripo</h2>
+            <span id="connection-state">未连接</span>
+          </div>
+          <p class="hint">建模、Agent 和图片分析共用你填写的 Tripo API Key，费用从对应的 Tripo 账号扣除。</p>
+          <div class="row settings-heading" id="chat-model-row" hidden>
+            <span>对话模型</span><strong id="chat-model"></strong>
+          </div>
+          <label class="row" for="tripo-region"><span>Tripo 站点</span></label>
           <select id="tripo-region">
             <option value="cn">国内站 · tripo3d.com</option>
             <option value="intl">国际站 · tripo3d.ai</option>
-            <option value="custom" hidden>自定义站点</option>
           </select>
-          <label class="row" for="api-key-input"><span>API Key</span></label>
-          <input id="api-key-input" type="password" placeholder="tsk_..." autocomplete="off" />
-          <label class="row"><span>本机代理（可选）</span></label>
-          <input id="proxy-input" type="text" placeholder="http://127.0.0.1:7890" autocomplete="off" />
-          <p class="hint">连不上 Tripo 时填写 Clash 等代理地址，留空则用系统代理或直连。</p>
-          <p id="settings-status" class="hint"></p>
+          <div class="row settings-heading">
+            <label for="api-key-input">API Key</label>
+            <a id="tripo-console-link" href="https://developers.tripo3d.com/en/keys" target="_blank" rel="noopener noreferrer">前往 Tripo 控制台 ↗</a>
+          </div>
+          <input id="api-key-input" type="password" placeholder="输入所选站点的 API Key" maxlength="512"
+                 autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="settings-privacy" />
+          <label class="row check">
+            <input type="checkbox" id="remember-tripo" />
+            <span>刷新后保留密钥，仅限当前标签页</span>
+          </label>
+          <p id="settings-privacy" class="hint">默认只存于页面内存。勾选后会写入浏览器会话存储，共用设备请勿勾选。调用时密钥会经过工作台后端，后端不会写入文件或数据库。</p>
+          <p id="settings-status" class="hint" role="status"></p>
           <div class="row buttons">
-            <button id="settings-close" class="ghost small">关闭</button>
-            <button id="settings-save" class="primary small">保存并验证</button>
+            <button id="settings-clear" class="text-btn" type="button" hidden>清除全部密钥</button>
+            <button id="settings-close" class="ghost small" type="button">关闭</button>
+            <button id="settings-save" class="primary small" type="button">验证并连接</button>
           </div>
         </div>
-      </div>
+      </dialog>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -97,7 +97,10 @@ class MockTripoClient:
     def image_to_image(self, image, prompt, **kwargs) -> str:
         """模拟图生图：输出一张 mask 候选 PNG。"""
         task_id = f"task_mock_{uuid.uuid4().hex[:10]}"
-        image_url = f"mock://{task_id}/mask_candidate.png"
+        filename = "mask_candidate"
+        if kwargs.get("model") == "chat_image_2.5_sunburst":
+            filename = "mock-back" if "正后方视图" in prompt else "mock-front"
+        image_url = f"mock://{task_id}/{filename}.png"
         self._artifacts[image_url] = None
         self._tasks[task_id] = {
             "task_id": task_id,
@@ -198,11 +201,20 @@ class MockTripoClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             from PIL import Image
-            if "mask_candidate.png" in url:
+            if "/mock-" in url:
+                from PIL import ImageDraw
+                image = Image.new("RGB", (512, 768), "#eef3ed")
+                label = "BACK" if "/mock-back" in url else "FRONT"
+                ImageDraw.Draw(image).text((256, 384), "MOCK / " + label, fill="#1b2320", anchor="mm", font_size=34)
+                image.save(dest)
+            elif "mask_candidate.png" in url:
                 image = Image.new("RGB", (64, 64), "white")
                 image.paste((255, 0, 0), (12, 8, 32, 56))
                 image.paste((0, 255, 0), (32, 8, 52, 56))
                 image.save(dest)
+            elif url.endswith("/mask.png"):
+                # 智能分割占位图应只有背景，避免把所有部件都匹配成同一种前景色。
+                Image.new("RGB", (8, 8), "white").save(dest)
             else:
                 Image.new("RGB", (8, 8), (255, 0, 0)).save(dest)
         else:

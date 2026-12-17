@@ -212,7 +212,7 @@ class SuperCompletionTests(unittest.TestCase):
                 trimesh.creation.icosphere(subdivisions=1).export(path)
 
         request = api.SuperCompleteRequest(part_names=["merged_1"], round_name="round_001", revision_name="rev1")
-        with patch.object(api, "_check_key"), patch.object(api, "_project", return_value=project), patch.object(api.threading, "Thread") as thread:
+        with patch.object(api, "_check_key"), patch.object(api, "_project", return_value=project), patch.object(api, "job_thread") as thread:
             api.super_complete_project("test", request)
             self.assertEqual(project.snapshot()["status"], "running")
             with self.assertRaises(api.HTTPException) as exc:
