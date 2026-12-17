@@ -156,7 +156,7 @@ def main() -> None:
             response = web.post(f"/api/projects/{branch['id']}/{route}", json={"granularity": "fine"})
             assert response.status_code == 202, response.text
             branches.append(settle(branch["id"]))
-        assert [branch["rounds"][0]["seg_type"] for branch in branches] == ["model", "mask"]
+        assert [branch["rounds"][0]["seg_type"] for branch in branches] == ["mask", "mask"]
         assert web.get(f"/api/projects/{parent['id']}").json() == parent
         branch_id = branches[0]["id"]
         assert web.post(f"/api/projects/{branch_id}/complete").status_code == 202
@@ -204,9 +204,7 @@ def main() -> None:
     manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["generation"]["base_file_token"], "重新分割应缓存基模 file_token"
 
-    # 3) 模拟服务仅返回占位图，没有可匹配的 Mask 色区。
-    assert all(part["color"] is None for part in round_a.parts)
-    assert all(part["color"] is None for part in round_b.parts)
+    # 3) 检查分割部件仍可用于视图展开。
     segmented_parts = mesh_ops.load_parts(round_b.viewer_glb)
     offsets = mesh_ops.explode_offsets(segmented_parts, t=0.5)
     assert set(offsets) == EXPECTED_NAMES
@@ -258,16 +256,16 @@ def main() -> None:
     ]
     assert [revision["part_names"] for revision in revisions] == [None, ["head"], ["head"]]
 
-    # 6) 补全后的随机顶点色：seed 持久化、跨修订稳定、互不撞色、与调色板一致。
+    # 6) 补全后的顶点色跨修订稳定；没有可用 Mask 颜色时使用随机调色板。
     seeds = {revision["palette_seed"] for revision in revisions}
     assert len(seeds) == 1, "重补修订应沿用同一 palette_seed"
     seed = seeds.pop()
-    assert isinstance(seed, int)
     for revision in revisions:
         colors = [tuple(part["color"]) for part in revision["parts"]]
         assert all(color is not None for color in colors), "补全后应有顶点色"
-        assert len(set(colors)) == 6, "随机顶点色撞色"
-        assert colors == mesh_ops.random_palette(6, seed), "颜色与持久化 seed 不一致"
+        if isinstance(seed, int):
+            assert len(set(colors)) == 6, "随机顶点色撞色"
+            assert colors == mesh_ops.random_palette(6, seed), "颜色与持久化 seed 不一致"
     base_colors = {part["name"]: tuple(part["color"]) for part in revisions[0]["parts"]}
     final_colors = {part["name"]: tuple(part["color"]) for part in revisions[-1]["parts"]}
     assert base_colors == final_colors, "重补后同名部件颜色发生跳变"

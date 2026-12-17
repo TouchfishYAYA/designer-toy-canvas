@@ -1,7 +1,7 @@
 import {
   applySuperResult, completeProject, createImageMask, createProject, exportAndDownload, forkProject, getProject, readMaskCandidate,
   maskChat, mergeParts, recolorProject, resegmentProject, retryParts, segmentWithMask, segmentWithUploadedMask, smartUvProject,
-  readProjectImage, superComplete, textureProject, type CanvasAction, type ModelQuality, type ProjectSnapshot, type SuperReference, type SuperViewSource,
+  readProjectImage, superComplete, textureProject, type CanvasAction, type ModelQuality, type ProjectSnapshot, type SuperReference,
 } from "./api";
 
 type Port = "image" | "base" | "model" | "mask" | "super";
@@ -53,7 +53,7 @@ export const NODES = {
   merge: { title: "合并部件", group: "建模", input: "model", output: "model", fields: [parts] },
   dovetail: { title: "切割与燕尾榫", group: "建模", input: "model", additionalInputs: ["base"], optionalInput: true },
   super: { title: "超级补全", group: "建模", input: "model", output: "super", fields: [
-    parts, select("source", "建模来源", "ai", "original", "model", "direct"), text("prompt", "部件补全提示词"),
+    parts,
   ] },
   applySuper: { title: "应用超级补全", group: "建模", input: "super", output: "model", fields: [
     text("superResult", "替换结果"),
@@ -84,6 +84,7 @@ export const NODES = {
 
 export type NodeKind = keyof typeof NODES;
 export const definitions: Record<NodeKind, Definition> = NODES;
+export const SUPER_COMPLETION_NODE_KINDS = new Set<NodeKind>(["super", "applySuper", "previewSuper"]);
 export function acceptsInput(kind: NodeKind, port: Port | undefined): boolean {
   const definition = definitions[kind];
   return Boolean(port && (definition.input === port || definition.additionalInputs?.includes(port)));
@@ -214,6 +215,7 @@ export async function executeNode(
   kind: NodeKind, values: NodeValues, files: Partial<Record<string, File>>, input: NodeOutput | undefined,
   host: WorkflowHost, progress: NodeProgress, task?: TaskControl,
 ): Promise<NodeOutput | undefined> {
+  if (SUPER_COMPLETION_NODE_KINDS.has(kind)) throw new Error("超级补全暂时停用");
   task?.signal.throwIfAborted();
   if (kind === "image") {
     if (!files.image) throw new Error("请在节点参数中选择参考图");
@@ -277,8 +279,7 @@ async function executeProjectNode(
   const names = resolveParts(upstream, values.parts);
   if (kind === "retry" && !names.length) throw new Error("请选择至少一个要补全的部件");
   if (kind === "merge" && names.length < 2) throw new Error("请选择至少两个要合并的部件");
-  if (kind === "super" && !names.length) throw new Error("请选择至少一个要超级补全的部件");
-  const superPrompt = kind === "super" && values.source === "original" ? required(values.prompt, "请填写部件补全提示词") : "";
+  if (kind === "super" && names.length !== 1) throw new Error("请选择一个要超级补全的部件或合并组");
   if (kind === "recolor" && !upstream.active_revision) throw new Error("请先连接补全结果");
   const message = kind === "agent" || kind === "mask" ? required(values.message, "请输入指令") : "";
   progress("正在准备独立分支…");
@@ -294,7 +295,7 @@ async function executeProjectNode(
     case "complete": await completeProject(id); break;
     case "retry": await retryParts(id, names); break;
     case "merge": await mergeParts(project, names); break;
-    case "super": await superComplete(project, names, values.source as SuperViewSource, superPrompt); break;
+    case "super": await superComplete(project, names); break;
     case "applySuper": {
       if (input.port !== "super") throw new Error("请连接超级补全结果");
       const scale = Number(values.scale);

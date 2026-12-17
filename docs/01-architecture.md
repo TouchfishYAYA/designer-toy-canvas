@@ -6,7 +6,7 @@
 core/
   config.py           环境配置
   tripo_client.py     Tripo REST、轮询、下载、代理与域名回退
-  llm.py              OpenAI 官方视觉对话与部件标签
+  llm.py              OpenAI 视觉标签与原图 Mask 生成
   pipeline_smart.py   生成、分割、补全、贴图及 manifest
   mesh_ops.py         部件解析、顶点色、替换和三维分离偏移
   exporters.py        GLB、OBJ、FBX 和 ZIP

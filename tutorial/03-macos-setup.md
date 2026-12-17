@@ -40,6 +40,7 @@ Key 在 <https://platform.tripo3d.ai> 的「API 密钥」页创建。
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=你的 OpenAI Key
 OPENAI_MODEL=gpt-5.5
+OPENAI_IMAGE_MODEL=gpt-image-2.5-sunburst
 ```
 
 ## 四、可能遇到的两件事

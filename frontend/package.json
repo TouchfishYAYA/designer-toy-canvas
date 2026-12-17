@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "manifold-3d": "^3.5.5",
     "three": "^0.169.0"
   },
   "devDependencies": {

@@ -11,6 +11,12 @@
     <div id="app">
       <!-- 全屏 3D 视口 -->
       <div id="viewport"></div>
+      <section id="mask-view-panel" hidden aria-label="部件图谱选择视图">
+        <div class="mask-view-head"><b>部件图谱</b><button id="mask-view-clear" class="ghost small" type="button">清空选择</button></div>
+        <p>点击选中 · 拖动完整框选 · Shift / Ctrl 追加</p>
+        <div id="mask-viewport"></div>
+        <p id="mask-view-status" role="status"></p>
+      </section>
 
       <!-- 顶栏：状态与创作旅程 -->
       <header id="topbar">
@@ -21,6 +27,7 @@
             <span id="phase-copy" class="topbar-sub">投一张图，拆出你的模型</span>
           </div>
           <button id="key-badge" class="chip-btn" title="设置 Tripo API Key">…</button>
+          <button id="openai-badge" class="chip-btn" title="设置 OpenAI API Key">OpenAI 未配置</button>
         </div>
         <nav id="phase-rail" aria-label="创作旅程">
           <span data-phase-node="create"><i>1</i>创造</span>
@@ -59,6 +66,7 @@
           <button type="button" data-quality="high" class="active"><b>精细高模</b><small>适合展示与制作</small></button>
         </div>
         <button id="start-btn" class="primary big" disabled>开始创造</button>
+        <p id="creation-flow-hint" class="hint">先用 OpenAI 从原图生成 Mask，再交给 Tripo 拆分模型。</p>
         <div class="upload-secondary">
           <button id="open-creation-settings" class="text-btn" type="button">创作设置</button>
           <button id="open-mask-upload" class="text-btn" type="button">我有分割图</button>
@@ -163,7 +171,7 @@
           <b>对话调 Mask</b>
           <button id="mask-chat-close" class="icon-btn" title="关闭">×</button>
         </div>
-        <p class="hint">用文字描述部件划分，AI 按描述生成分割 Mask；满意后用它重新分拆当前模型。</p>
+        <p class="hint">用文字描述部件划分，OpenAI 根据上传原图生成 Mask；满意后用它重新分拆当前模型。</p>
         <div id="mask-chat-msgs"></div>
         <div class="mask-chat-input row">
           <input id="mask-chat-input" type="text" placeholder="如：把表盘、指针、星星装饰分开" />
@@ -172,26 +180,51 @@
         <button id="mask-chat-apply" class="primary big" disabled>用此 Mask 重新分割</button>
       </aside>
 
-      <!-- 部件浮卡（点击部件出现） -->
-      <aside id="part-card" hidden>
-        <div class="part-head">
-          <span id="part-swatch" class="swatch"></span>
-          <b id="part-name"></b>
-          <button id="part-close" class="icon-btn" title="关闭">×</button>
-        </div>
-        <div id="part-meta" class="part-meta"></div>
-        <div class="part-actions">
-          <button id="merge-btn" class="primary small" hidden>合并部件</button>
-          <button id="isolate-btn" class="ghost small">隔离查看</button>
-          <button id="retry-btn" class="ghost small" hidden>重补此部件</button>
-          <select id="super-view-source" class="small" aria-label="建模来源" title="AI 推测会生成多视图；模型渲染保留当前形状；直接使用 Mask 会跳过多视图推测">
-            <option value="ai">AI 推测多视图</option>
-            <option value="model">当前模型渲染多视图</option>
-            <option value="direct">直接使用 Mask 建模</option>
-          </select>
-          <button id="super-complete-btn" class="primary small" title="用多视图 Mask 重新生成模型，完成后打开预览（消耗建模积分）">超级补全</button>
-        </div>
-      </aside>
+      <div id="right-panels" hidden>
+        <!-- 部件浮卡（点击部件出现） -->
+        <aside id="part-card" hidden>
+          <div class="part-head">
+            <span id="part-swatch" class="swatch"></span>
+            <b id="part-name"></b>
+            <button id="part-close" class="icon-btn" title="关闭">×</button>
+          </div>
+          <div id="part-meta" class="part-meta"></div>
+          <div class="part-actions">
+            <button id="merge-btn" class="primary small" hidden>合并部件</button>
+            <button id="isolate-btn" class="ghost small">隔离查看</button>
+            <button id="retry-btn" class="ghost small" hidden>重补此部件</button>
+            <button id="super-complete-btn" class="primary small" title="按 Mask 从原图提取所选部件，交给 Tripo 生成模型（消耗建模积分）" hidden>超级补全</button>
+          </div>
+        </aside>
+
+        <aside id="dovetail-panel" aria-labelledby="dovetail-title">
+          <h2 id="dovetail-title">切割</h2>
+          <div class="dovetail-actions">
+            <button id="dovetail-cut-btn" class="ghost small" type="button" disabled title="选中部件后画线切割，会自动尝试封闭开口">切割</button>
+            <button id="dovetail-key-btn" class="ghost small" type="button" disabled aria-controls="key-panel" aria-expanded="false" title="选中同一次切割产生的两块，创建燕尾榫">增加 Key</button>
+          </div>
+          <p id="dovetail-hint" class="hint">选中一个部件可切割，选中同一切口的两块可增加 Key。</p>
+          <div id="cut-guide" hidden>
+            <span id="cut-guide-text" role="status">在模型上拖线切割 · 右键调整视角 · Esc 取消</span>
+            <button id="cut-cancel" class="text-btn" type="button">取消</button>
+          </div>
+          <section id="key-panel" hidden aria-labelledby="key-title">
+            <div class="key-panel-head"><b id="key-title">燕尾榫设置</b><button id="key-close" class="icon-btn" type="button" aria-label="关闭燕尾榫设置">×</button></div>
+            <p class="hint">金色线框预览连接位置。</p>
+            <fieldset id="key-fields">
+              <label>整体尺寸<input id="key-scale" type="number" min="0.05" max="5" step="0.05" value="1" /></label>
+              <label>高度系数<input id="key-height" type="number" min="0.05" max="5" step="0.05" value="0.926" /></label>
+              <label>顶部比例<input id="key-taper" type="number" min="0.1" max="1" step="0.05" value="0.6" /></label>
+              <label>配合间隙 %<input id="key-gap" type="number" min="0" max="50" step="0.5" value="3" /></label>
+              <label>横向偏移<input id="key-x" type="number" min="-3" max="3" step="0.05" value="0" /></label>
+              <label>纵向偏移<input id="key-y" type="number" min="-3" max="3" step="0.05" value="0" /></label>
+              <label class="key-flip"><input id="key-flip" type="checkbox" />交换凸榫与凹槽</label>
+            </fieldset>
+            <p id="key-note" class="hint" role="status">应用后保存为项目新版本。</p>
+            <button id="key-apply" class="primary" type="button">应用 Key</button>
+          </section>
+        </aside>
+      </div>
 
       <!-- HDRI 环境光调节 -->
       <div id="lighting-pop" class="pop" hidden>
@@ -218,7 +251,7 @@
       <!-- 重新分割弹层 -->
       <div id="resegment-pop" class="pop" hidden>
         <h3>重新智能分割</h3>
-        <p class="hint">换提示词或粒度，对同一基模重新分割（不重新建模）。</p>
+        <p class="hint">按提示词和粒度，用 OpenAI 从上传原图生成新的 MASK，再交给 Tripo 分割已有基模。</p>
         <input id="reseg-hint" type="text" placeholder="提示词（可选）" />
         <label class="row"><span>粒度</span>
           <select id="reseg-granularity">
@@ -298,9 +331,9 @@
             <select id="super-results" aria-label="超级补全结果"></select>
             <button id="super-close" class="ghost small">关闭</button>
           </div>
-          <p class="hint">先预览，再应用。开启“显示其他部件”后，可在右侧调整位置、旋转和大小；应用时保留预览中的调整。</p>
+          <p class="hint">根据原场景部件估计缩放、旋转和位置，默认显示其他部件供对齐检查；可继续微调，应用时保留预览中的调整。</p>
           <div class="super-content">
-            <div><img id="super-image" alt="用于建模的 Mask 视图" /><p id="super-input-caption" class="hint">本次建模输入</p>
+            <div><img id="super-image" alt="用于建模的部件原图" /><p id="super-input-caption" class="hint">本次建模输入</p>
               <details id="super-comparison" hidden>
                 <summary>查看轮廓叠加（估计视角）</summary>
                 <img id="super-comparison-image" alt="红色为原 Mask 独有区域，蓝色为模型投影独有区域，绿色为重合区域" style="width:100%" />
@@ -315,7 +348,7 @@
             <div class="super-preview">
               <div id="super-viewport"></div>
               <div class="super-preview-controls">
-                <button id="super-show-others" class="ghost small" type="button" aria-pressed="false">显示其他部件</button>
+                <button id="super-show-others" class="ghost small" type="button" aria-pressed="true">隐藏其他部件</button>
                 <fieldset id="super-placement">
                   <legend>对齐微调</legend>
                   <span class="hint">位置（部件尺寸 %）</span>
@@ -336,8 +369,17 @@
               </div>
             </div>
           </div>
+          <details id="super-input-alignment" hidden>
+            <summary>核对原图、MASK 与裁剪位置</summary>
+            <p class="hint">从左到右：原图、MASK 叠加、建模输入还原到原图、实际裁剪输入。前三张共用原图坐标；裁剪输入单独居中，不代表场景中的位置或尺寸。</p>
+            <img id="super-input-alignment-image" alt="原图、MASK、裁剪回填和建模输入对照" style="width:100%" />
+            <a id="super-input-original-download" download>下载原图坐标下的部件图</a>
+            <a id="super-input-transform-download" download>下载二维裁剪变换</a>
+            <a id="super-alignment-download" download>下载三维对齐估计</a>
+            <p class="hint">三维位置、旋转和大小由原场景的主要部件表面拟合估计。独立生成的模型形状可能不同，请结合其他部件检查，必要时微调。</p>
+          </details>
           <p id="super-error" class="error" hidden></p>
-          <div class="row buttons"><button id="super-apply" class="primary small">应用到场景</button><a id="super-image-download" class="ghost btn-link" download>下载 Mask 预览 PNG</a><a id="super-model-download" class="primary btn-link" download>下载模型 GLB</a></div>
+          <div class="row buttons"><button id="super-apply" class="primary small">应用到场景</button><a id="super-image-download" class="ghost btn-link" download>下载建模输入 PNG</a><a id="super-model-download" class="primary btn-link" download>下载对齐模型 GLB</a><a id="super-raw-model-download" class="ghost btn-link" download>下载 Tripo 原始 GLB</a></div>
         </div>
       </div>
       <div id="mask-overlay" hidden>
@@ -376,7 +418,7 @@
                 <p>
                   拆得不合心意，点「对话调 Mask」，用一句话说清要怎么分，
                   面板里会给出新的分割示意图；满意后点「用此 Mask 重新分割」。
-                  只想换粗细，用「重新分割」改粒度更快。
+                  要按新粒度自动生成 MASK 并分割，可使用「重新分割」。
                 </p>
               </li>
               <li>
@@ -438,6 +480,27 @@
           <div class="row buttons">
             <button id="settings-close" class="ghost small">关闭</button>
             <button id="settings-save" class="primary small">保存并验证</button>
+          </div>
+        </div>
+      </div>
+      <div id="openai-settings-overlay" class="settings-overlay" hidden>
+        <div class="settings-card" role="dialog" aria-modal="true" aria-labelledby="openai-settings-title">
+          <h2 id="openai-settings-title">OpenAI 配置</h2>
+          <p class="hint">配置保存在本机 .env，并立即用于新任务。可在 <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">OpenAI 平台</a>创建 API Key。</p>
+          <label for="openai-key-input">API Key</label>
+          <input id="openai-key-input" type="password" placeholder="sk-..." autocomplete="off" />
+          <p id="openai-key-hint" class="hint"></p>
+          <label for="openai-base-url-input">接口地址</label>
+          <input id="openai-base-url-input" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" />
+          <label for="openai-model-input">对话模型</label>
+          <input id="openai-model-input" type="text" placeholder="gpt-5.5" autocomplete="off" />
+          <label for="openai-image-model-input">图片模型</label>
+          <input id="openai-image-model-input" type="text" placeholder="gpt-image-2.5-sunburst" autocomplete="off" />
+          <p id="openai-settings-status" class="hint" role="status"></p>
+          <div class="row buttons">
+            <button id="openai-settings-close" class="ghost small" type="button">关闭</button>
+            <button id="openai-key-clear" class="ghost small" type="button">清除密钥</button>
+            <button id="openai-settings-save" class="primary small" type="button">保存并验证</button>
           </div>
         </div>
       </div>

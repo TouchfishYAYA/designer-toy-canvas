@@ -30,7 +30,7 @@ TRIPO_STAGING_BASE_URL: str = os.getenv(
 ).rstrip("/")
 TRIPO_INTL_STAGING_API_KEY: str = os.getenv("TRIPO_INTL_STAGING_API_KEY", "").strip()
 
-# 对话调 Mask：OpenAI 官方视觉对话整理标签，Tripo banana_pro 根据参考图出 Mask。
+# 对话调 Mask：OpenAI 视觉对话整理标签，图片编辑模型直接从上传原图生成 Mask。
 # LLM_* 作为旧配置名兼容读取；新配置统一使用 OPENAI_*。
 OPENAI_BASE_URL: str = os.getenv(
     "OPENAI_BASE_URL",
@@ -42,6 +42,7 @@ OPENAI_API_KEY: str = os.getenv(
 OPENAI_MODEL: str = os.getenv(
     "OPENAI_MODEL", os.getenv("LLM_MODEL", "gpt-5.5")
 ).strip()
+OPENAI_IMAGE_MODEL: str = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.5-sunburst").strip()
 
 # 工作台森林边框背景：可在 .env 指向本地 PNG/JPG/WebP 文件。
 FOREST_BACKGROUND_PATH: str = os.getenv("FOREST_BACKGROUND_PATH", "").strip()
@@ -195,3 +196,18 @@ def set_proxy(proxy: str) -> None:
     with _settings_lock:
         _persist_env({"TRIPO_PROXY": proxy.strip()})
         TRIPO_PROXY = proxy.strip()
+
+
+def set_openai_settings(api_key: str, base_url: str, model: str, image_model: str) -> None:
+    """Persist OpenAI settings and apply them to new requests immediately."""
+    global OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_IMAGE_MODEL
+    with _settings_lock:
+        updates = {
+            "OPENAI_API_KEY": api_key,
+            "OPENAI_BASE_URL": base_url,
+            "OPENAI_MODEL": model,
+            "OPENAI_IMAGE_MODEL": image_model,
+        }
+        _persist_env(updates)
+        OPENAI_API_KEY, OPENAI_BASE_URL = api_key, base_url
+        OPENAI_MODEL, OPENAI_IMAGE_MODEL = model, image_model

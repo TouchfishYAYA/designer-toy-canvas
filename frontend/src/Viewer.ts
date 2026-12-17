@@ -53,6 +53,9 @@ function nameUnit(name: string): THREE.Vector3 {
 export class Viewer {
   parts: ViewerPart[] = [];
   onSelect: () => void = () => {};
+  onCutPlane: (normal: number[], origin: number[], tangent: number[]) => void = () => {};
+  onCutError: (message: string) => void = () => {};
+  interactionLocked = false;
 
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
@@ -76,6 +79,89 @@ export class Viewer {
   private marquee: { pointerId: number; start: THREE.Vector2; end: THREE.Vector2; moved: boolean; controlsEnabled: boolean; additive: boolean; baseSelection: Set<string> } | null = null;
   private selectionBox = document.createElement("div");
   private pointerMode: "select" | "orbit" = "select";
+  private cutTarget: string | null = null;
+  private cutDrag: { id: number; start: THREE.Vector2; controlsEnabled: boolean } | null = null;
+  private cutOverlay = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  private cutStroke = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  private keyPreview: THREE.LineSegments | null = null;
+
+  get cuttingPart(): string | null { return this.cutTarget; }
+
+  beginCut(name: string): void {
+    this.endMarquee();
+    this.endCut();
+    this.setExplode(0);
+    this.cutTarget = name;
+    this.container.classList.add("cutting");
+  }
+
+  endCut(): void {
+    this.endCutStroke();
+    this.cutTarget = null;
+    this.container.classList.remove("cutting");
+  }
+
+  showKeyPreview(vertices: number[] | null, triangles: number[] = []): void {
+    if (this.keyPreview) {
+      this.scene.remove(this.keyPreview);
+      this.keyPreview.geometry.dispose();
+      (this.keyPreview.material as THREE.Material).dispose();
+      this.keyPreview = null;
+    }
+    if (!vertices) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+    geometry.setIndex(triangles);
+    this.keyPreview = new THREE.LineSegments(new THREE.EdgesGeometry(geometry),
+      new THREE.LineBasicMaterial({ color: 0xffce83, depthTest: false, transparent: true, opacity: .95 }));
+    geometry.dispose();
+    this.keyPreview.renderOrder = 10;
+    this.scene.add(this.keyPreview);
+  }
+
+  private endCutStroke(): void {
+    const drag = this.cutDrag;
+    this.cutDrag = null;
+    this.cutOverlay.style.display = "none";
+    if (drag) {
+      this.controls.enabled = drag.controlsEnabled;
+      const canvas = this.renderer.domElement;
+      if (canvas.hasPointerCapture(drag.id)) canvas.releasePointerCapture(drag.id);
+    }
+  }
+
+  private cutPoint(event: PointerEvent): THREE.Vector2 {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return new THREE.Vector2(THREE.MathUtils.clamp(event.clientX - rect.left, 0, rect.width),
+      THREE.MathUtils.clamp(event.clientY - rect.top, 0, rect.height));
+  }
+
+  private finishCut(event: PointerEvent): void {
+    const drag = this.cutDrag;
+    if (!drag || drag.id !== event.pointerId) return;
+    const end = this.cutPoint(event);
+    this.endCutStroke();
+    if (drag.start.distanceTo(end) < 12) { this.onCutError("请在模型上拖出更长的切割线"); return; }
+    const part = this.parts.find(p => p.name === this.cutTarget);
+    if (!part) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.camera.updateMatrixWorld(true);
+    this.scene.updateMatrixWorld(true);
+    const ray = (point: THREE.Vector2) => {
+      this.raycaster.setFromCamera(new THREE.Vector2(point.x / rect.width * 2 - 1, 1 - point.y / rect.height * 2), this.camera);
+      return this.raycaster.ray.clone();
+    };
+    const first = ray(drag.start), second = ray(end);
+    const normal = new THREE.Vector3().crossVectors(first.direction, second.direction);
+    if (normal.lengthSq() < 1e-12) { this.onCutError("切割线无效，请重新画线"); return; }
+    normal.normalize();
+    const center = new THREE.Box3().setFromObject(part.mesh).getCenter(new THREE.Vector3());
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(this.camera.getWorldDirection(new THREE.Vector3()), center);
+    const a = first.intersectPlane(plane, new THREE.Vector3()), b = second.intersectPlane(plane, new THREE.Vector3());
+    if (!a || !b) { this.onCutError("无法确定切面，请调整视角"); return; }
+    this.endCut();
+    this.onCutPlane(normal.toArray(), a.toArray(), b.sub(a).normalize().toArray());
+  }
 
   get isIsolated(): boolean {
     return this.isolated;
@@ -83,6 +169,28 @@ export class Viewer {
 
   get selection(): ReadonlySet<string> {
     return this.selected;
+  }
+
+  /** Read assembly coordinates without baking the display's explode offset. */
+  selectedGeometry(): { name: string; positions: Float32Array; indices: Uint32Array }[] {
+    this.scene.updateMatrixWorld(true);
+    return this.parts.filter(part => this.selected.has(part.name)).map(part => {
+      const mesh = part.mesh;
+      const local = new THREE.Matrix4().compose(part.basePosition, mesh.quaternion, mesh.scale);
+      const transform = new THREE.Matrix4().multiplyMatrices(mesh.parent?.matrixWorld ?? new THREE.Matrix4(), local);
+      const attribute = mesh.geometry.getAttribute("position");
+      const positions = new Float32Array(attribute.count * 3);
+      const point = new THREE.Vector3();
+      for (let i = 0; i < attribute.count; i++) {
+        point.fromBufferAttribute(attribute, i).applyMatrix4(transform).toArray(positions, i * 3);
+      }
+      const index = mesh.geometry.getIndex();
+      const indices = index ? Uint32Array.from(index.array) : Uint32Array.from({ length: attribute.count }, (_, i) => i);
+      if (transform.determinant() < 0) {
+        for (let i = 0; i < indices.length; i += 3) [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
+      }
+      return { name: part.name, positions, indices };
+    });
   }
 
   constructor(private container: HTMLElement) {
@@ -123,11 +231,28 @@ export class Viewer {
     const preview = container.closest("dialog");
     (preview ? container : document.body).appendChild(this.selectionBox);
     const canvas = this.renderer.domElement;
+    this.cutOverlay.classList.add("cut-stroke-overlay");
+    this.cutOverlay.style.display = "none";
+    this.cutOverlay.append(this.cutStroke);
+    container.append(this.cutOverlay);
     // Reserve left drag for selection before OrbitControls handles it.
     canvas.addEventListener("pointerdown", (e) => {
       if (!e.isPrimary || e.button !== 0 || e.pointerType === "touch" || this.pointerMode === "orbit") return;
       e.preventDefault();
       e.stopImmediatePropagation();
+      if (this.interactionLocked) return;
+      if (this.cutTarget) {
+        const start = this.cutPoint(e);
+        this.cutDrag = { id: e.pointerId, start, controlsEnabled: this.controls.enabled };
+        this.controls.enabled = false;
+        for (const suffix of ["1", "2"]) {
+          this.cutStroke.setAttribute(`x${suffix}`, String(start.x));
+          this.cutStroke.setAttribute(`y${suffix}`, String(start.y));
+        }
+        this.cutOverlay.style.display = "block";
+        canvas.setPointerCapture(e.pointerId);
+        return;
+      }
       this.marquee = {
         pointerId: e.pointerId, start: new THREE.Vector2(e.clientX, e.clientY),
         end: new THREE.Vector2(e.clientX, e.clientY), moved: false,
@@ -138,6 +263,12 @@ export class Viewer {
       canvas.setPointerCapture(e.pointerId);
     }, true);
     canvas.addEventListener("pointermove", (e) => {
+      if (this.cutDrag?.id === e.pointerId) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        const point = this.cutPoint(e);
+        this.cutStroke.setAttribute("x2", String(point.x)); this.cutStroke.setAttribute("y2", String(point.y));
+        return;
+      }
       const drag = this.marquee;
       if (!drag || drag.pointerId !== e.pointerId) return;
       e.preventDefault();
@@ -154,6 +285,10 @@ export class Viewer {
       if (drag.moved) this.selectRectangle(drag.start, drag.end, drag.baseSelection);
     }, true);
     canvas.addEventListener("pointerup", (e) => {
+      if (this.cutDrag?.id === e.pointerId) {
+        e.preventDefault(); e.stopImmediatePropagation(); this.finishCut(e); return;
+      }
+      if (this.interactionLocked) { e.stopImmediatePropagation(); return; }
       const drag = this.marquee;
       if (!drag || drag.pointerId !== e.pointerId) return;
       e.preventDefault();
@@ -172,6 +307,8 @@ export class Viewer {
     canvas.addEventListener("pointercancel", () => this.endMarquee());
     canvas.addEventListener("lostpointercapture", () => this.endMarquee());
     window.addEventListener("blur", () => this.endMarquee());
+    for (const event of ["pointercancel", "lostpointercapture"]) canvas.addEventListener(event, () => this.endCutStroke());
+    window.addEventListener("blur", () => this.endCutStroke());
 
     this.renderer.domElement.addEventListener("pointerdown", (e) => {
       this.downPos.set(e.clientX, e.clientY);
@@ -189,6 +326,8 @@ export class Viewer {
   /** preserveView=true 时保留相机位置与当前分离程度（用于随机换色后重载）。 */
   async load(url: string, preserveView = false): Promise<ViewerPart[]> {
     this.endMarquee();
+    this.endCut();
+    this.showKeyPreview(null);
     const version = ++this.loadVersion;
     const keptExplode = this.explodeT;
     if (this.group) {

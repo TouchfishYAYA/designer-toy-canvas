@@ -229,7 +229,7 @@ class TripoClient:
         output_format: str = "png",
         **extra,
     ) -> str:
-        """Use one or more reference images with an editing prompt."""
+        """Tripo 图生图，用于超级补全等多视图生成；对话 Mask 使用 OpenAI。"""
         data = self._post_json(
             "/generation/image-to-image",
             {

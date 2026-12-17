@@ -1,4 +1,4 @@
-"""Extract selected Mask colors and generate a standalone experimental model."""
+"""Extract original-image pixels through the selected Mask and generate a part model."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,7 +7,7 @@ import shutil
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -53,13 +53,28 @@ def apply_part_model(workdir: Path, snapshot: dict, result: dict, *, persist: bo
     target_extent = float(np.max(bounds[1] - bounds[0]))
     if not np.isfinite(extent + target_extent) or min(extent, target_extent) <= 1e-9:
         raise ValueError("模型尺寸无效，无法自动对齐")
-    center = mesh.bounds.mean(axis=0)
     placement = placement or {"offset": [0, 0, 0], "rotation": [0, 0, 0], "scale": 1}
-    scale = target_extent / extent * placement["scale"]
-    transform = np.eye(4)
-    transform[:3, :3] = Rotation.from_euler("xyz", placement["rotation"], degrees=True).as_matrix() * scale
-    target_center = bounds.mean(axis=0) + np.asarray(placement["offset"]) * target_extent
-    transform[:3, 3] = target_center - transform[:3, :3] @ center
+    if result.get("view_source") == "original":
+        from .part_alignment import resolve_alignment
+        automatic = resolve_alignment(workdir, result, reference, generated, reference_parts)
+        base_transform = np.asarray(automatic["matrix"])
+        bounds = np.asarray(automatic["reference_bounds"])
+        target_extent = automatic["reference_extent"]
+    else:
+        # Preserve legacy result placement; new original-image results use surface fitting.
+        base_transform = np.eye(4)
+        base_transform[:3, :3] *= target_extent / extent
+        base_transform[:3, 3] = bounds.mean(axis=0) - base_transform[:3, :3] @ mesh.bounds.mean(axis=0)
+        automatic = {"method": "legacy_bounds", "matrix": base_transform.tolist(), "exact_transform": False}
+    # User adjustments compose AFTER the automatic transform, around the fixed
+    # original reference center. Never normalize or re-fit an applied revision.
+    pivot = bounds.mean(axis=0)
+    adjustment = np.eye(4)
+    adjustment[:3, :3] = Rotation.from_euler("xyz", placement["rotation"], degrees=True).as_matrix() * placement["scale"]
+    target_center = pivot + np.asarray(placement["offset"]) * target_extent
+    adjustment[:3, 3] = target_center - adjustment[:3, :3] @ pivot
+    transform = adjustment @ base_transform
+    scale = float(np.cbrt(np.linalg.det(transform[:3, :3])))
     mesh.apply_transform(transform)
     name = next((p.name for p in selected if result["part_names"][0] in origins.get(p.name, [p.name])), selected[0].name)
     replacement = mesh_ops.Part(name, mesh)
@@ -82,7 +97,7 @@ def apply_part_model(workdir: Path, snapshot: dict, result: dict, *, persist: bo
         output = workdir / "super_completions" / result["id"] / "scene-preview.glb"
         output.parent.mkdir(parents=True, exist_ok=True)
         exporters.export_glb_combined(assembled if include_others else [replacement], output)
-        return {"preview_glb": str(output)}
+        return {"preview_glb": str(output), "auto_alignment": automatic}
 
     manifest_path = workdir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -99,9 +114,13 @@ def apply_part_model(workdir: Path, snapshot: dict, result: dict, *, persist: bo
         "parts": [p.info() for p in assembled], "credits": 0,
         "local_assembly": True, "replacement_sources": origins, "super_result_id": result["id"],
         "alignment": {"scale": scale, "center": target_center.tolist(), "placement": placement,
-                      "matrix": transform.tolist(), "reference_bounds": bounds.tolist()},
+                      "matrix": transform.tolist(), "inverse_matrix": np.linalg.inv(transform).tolist(),
+                      "automatic": automatic, "reference_bounds": bounds.tolist()},
     }
     entry.setdefault("revisions", []).append(revision)
+    if previous and "dovetail_cuts" in previous:
+        revision["dovetail_cuts"] = [c for c in previous["dovetail_cuts"] if not {c["a"], c["b"]} & removed]
+        revision["dovetail_sources"] = {k: v for k, v in previous.get("dovetail_sources", {}).items() if k not in removed}
     manifest.update(active_round=target["name"], parts=revision["parts"], viewer_glb=str(workdir / "viewer.glb"))
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     shutil.copyfile(output, workdir / "completed.glb")
@@ -109,7 +128,11 @@ def apply_part_model(workdir: Path, snapshot: dict, result: dict, *, persist: bo
     return revision
 
 
-def extract_part_mask(round_data: dict, part_names: list[str]) -> Image.Image:
+def extract_part_image(round_data: dict, part_names: list[str], image_path: str | Path | None) -> Image.Image:
+    if not image_path or not Path(image_path).is_file():
+        raise ValueError("项目缺少上传原图，无法提取部件原图")
+    with Image.open(image_path) as source:
+        original = ImageOps.exif_transpose(source).convert("RGBA")
     # Always use the segmentation palette, never recolored completion vertices.
     parts = {part["name"]: part for part in round_data.get("parts", [])}
     selected = list(dict.fromkeys(part_names))
@@ -133,17 +156,32 @@ def extract_part_mask(round_data: dict, part_names: list[str]) -> Image.Image:
     for index in selected_indices:
         if not np.any((distances <= 55) & (indices == index)):
             raise ValueError("Mask 中未找到所选部件的颜色区域")
+    mask_size = [rgb.shape[1], rgb.shape[0]]
+    if abs((mask_size[0] / mask_size[1]) / (original.width / original.height) - 1) > .02:
+        raise ValueError("Mask 与原图宽高比例不一致，不能直接对应像素；请从原图重新生成 Mask")
+    keep = np.asarray(Image.fromarray(keep).resize(original.size, Image.Resampling.NEAREST)).copy()
+    keep &= np.asarray(original)[:, :, 3] > 0
+    if not np.any(keep):
+        raise ValueError("所选 Mask 区域在原图中没有可用像素")
+    background = Image.new("RGBA", original.size, "white")
+    background.alpha_composite(original)
+    rgb = np.asarray(background.convert("RGB"))
     pixels = np.full_like(rgb, 255)
     pixels[keep] = rgb[keep]
     rows, cols = np.nonzero(keep)
     crop_box = [int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1]
     cropped = Image.fromarray(pixels).crop(crop_box)
+    silhouette = np.full_like(rgb, 255)
+    silhouette[keep] = (255, 0, 0)
+    silhouette = Image.fromarray(silhouette).crop(crop_box)
     # Center with a white margin without stretching the silhouette.
     side = max(cropped.size)
     padding = max(8, round(side * 0.1))
     canvas = Image.new("RGB", (side + 2 * padding, side + 2 * padding), "white")
     paste = [(canvas.width - cropped.width) // 2, (canvas.height - cropped.height) // 2]
     canvas.paste(cropped, tuple(paste))
+    reference = Image.new("RGB", canvas.size, "white")
+    reference.paste(silhouette, tuple(paste))
     original_size = canvas.width
     canvas.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
     resize = canvas.width / original_size
@@ -155,217 +193,116 @@ def extract_part_mask(round_data: dict, part_names: list[str]) -> Image.Image:
         "source_to_input": [[resize, 0, (paste[0] - crop_box[0] + .5) * resize - .5],
                             [0, resize, (paste[1] - crop_box[1] + .5) * resize - .5], [0, 0, 1]],
         "part_names": selected, "source_mask": str(path),
+        "source_image": str(image_path), "mask_size": mask_size,
     }
+    crop = canvas.info["mask_crop"]
+    crop["input_to_source"] = np.linalg.inv(np.asarray(crop["source_to_input"])).tolist()
+    sx, sy = original.width / mask_size[0], original.height / mask_size[1]
+    crop["mask_to_source"] = [[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]]
+    crop["mask_to_input"] = (np.asarray(crop["source_to_input"]) @ np.asarray(crop["mask_to_source"])).tolist()
+    reference = reference.resize(canvas.size, Image.Resampling.NEAREST)
+    reference.info["mask_crop"] = canvas.info["mask_crop"]
+    canvas.info["selection_mask"] = reference
     return canvas
 
 
-VIEW_NAMES = ("front", "left", "back", "right")
+def input_alignment_artifacts(workdir: Path, result: dict) -> dict:
+    """Show actual saved API pixels on the original canvas, including old results."""
+    crop = result.get("mask_crop") or {}
+    if not crop.get("source_to_input") or not crop.get("source_image"):
+        raise ValueError("此历史结果没有原图裁剪坐标记录")
+    directory = workdir / "super_completions" / result["id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    with Image.open(crop["source_image"]) as source:
+        rgba = ImageOps.exif_transpose(source).convert("RGBA")
+        background = Image.new("RGBA", rgba.size, "white")
+        background.alpha_composite(rgba)
+        original = background.convert("RGB")
+    with Image.open(result["input_image"]) as source:
+        submitted = source.convert("RGB")
+    matrix = np.asarray(crop["source_to_input"], dtype=float)
+    # Pillow's affine operates on pixel-edge coordinates, while the saved matrix
+    # uses pixel-center coordinates. Convert explicitly before resampling.
+    affine = matrix.copy()
+    affine[:2, 2] += .5 - matrix[:2, :2] @ np.array([.5, .5])
+    restored = submitted.transform(original.size, Image.Transform.AFFINE,
+                                   tuple(affine[:2].reshape(-1)), Image.Resampling.NEAREST, fillcolor="white")
+    with Image.open(crop["source_mask"]) as mask:
+        mask = ImageOps.exif_transpose(mask).convert("RGB").resize(original.size, Image.Resampling.NEAREST)
+    mask_pixels = np.asarray(mask)
+    colored = np.ptp(mask_pixels, axis=2) > 75
+    overlay = np.asarray(original).copy()
+    overlay[colored] = np.rint(.65 * overlay[colored] + .35 * mask_pixels[colored]).astype(np.uint8)
+    overlay = Image.fromarray(overlay)
+    ImageDraw.Draw(overlay).rectangle(crop["crop_box"], outline=(255, 120, 0), width=2)
+    # The first three panels have identical size and coordinate origin.
+    width, height = original.size
+    panel = Image.new("RGB", (width * 4, height + 32), "white")
+    draw = ImageDraw.Draw(panel)
+    for i, (label, im) in enumerate((("Original", original), ("Mask overlay + crop box", overlay),
+                                    ("API input restored to original", restored), ("Actual cropped API input", submitted))):
+        draw.text((i * width + 6, 8), label, fill="black")
+        im = im.copy()
+        im.thumbnail((width, height))
+        panel.paste(im, (i * width, 32))
+    audit = directory / "input-alignment.png"
+    restored_path = directory / "input-original-canvas.png"
+    report_path = directory / "input-transform.json"
+    panel.save(audit)
+    restored.save(restored_path)
+    report = {**crop, "input_to_source": np.linalg.inv(matrix).tolist(),
+              "note": "二维矩阵只还原裁剪、居中和缩放；三维模型需另行估计相对原场景的相似变换。"}
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"input_alignment_image": str(audit), "input_original_canvas": str(restored_path),
+            "input_transform_json": str(report_path)}
 
 
-def render_part_views(snapshot: dict, part_names: list[str], size: int = 512) -> dict[str, Image.Image]:
-    """Orthographic Mask renders in GLB's Y-up coordinates, without scene explosion."""
-    target = next(r for r in snapshot["rounds"] if r["name"] == snapshot["active_round"])
-    revision = next((r for r in target.get("revisions", []) if r["name"] == snapshot.get("active_revision")), None)
-    source = (revision or {}).get("assembled_glb") or target["viewer_glb"]
-    origins = (revision or {}).get("replacement_sources", {})
-    requested = set(part_names)
-    parts = [p for p in mesh_ops.load_parts(source) if set(origins.get(p.name, [p.name])) & requested]
-    if not parts:
-        raise ValueError("当前场景中没有可渲染的所选部件")
-    palette = {p["name"]: p.get("color") for p in target["parts"]}
-    vertices = np.concatenate([p.mesh.vertices for p in parts])
-    center = (vertices.min(axis=0) + vertices.max(axis=0)) / 2
-    extent = float(np.ptp(vertices, axis=0).max())
-    if not np.isfinite(extent) or extent <= 1e-9:
-        raise ValueError("部件尺寸无效，无法生成多视图")
-    scale = (size - 1) * 0.8 / extent
-    # Camera positions: +Z, -X, -Z, +X. Screen right follows camera orientation.
-    axes = {"front": ((1, 0, 0), (0, 0, 1)), "left": ((0, 0, 1), (-1, 0, 0)),
-            "back": ((-1, 0, 0), (0, 0, -1)), "right": ((0, 0, -1), (1, 0, 0))}
-    views = {}
-    for view, (horizontal, depth_axis) in axes.items():
-        pixels = np.full((size, size, 3), 255, dtype=np.uint8)
-        depth = np.full((size, size), -np.inf)
-        for part in parts:
-            color = palette.get(part.name) or next((palette.get(n) for n in origins.get(part.name, []) if palette.get(n)), None) or (255, 0, 0)
-            v = part.mesh.vertices - center
-            projected = np.column_stack((v @ horizontal * scale + (size - 1) / 2,
-                                         -v[:, 1] * scale + (size - 1) / 2, v @ depth_axis))
-            for triangle in projected[part.mesh.faces]:
-                a, b, c = triangle
-                denominator = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
-                if abs(denominator) < 1e-10:
-                    continue
-                lo = np.maximum(np.floor(triangle[:, :2].min(axis=0)).astype(int), 0)
-                hi = np.minimum(np.ceil(triangle[:, :2].max(axis=0)).astype(int), size - 1)
-                x, y = np.meshgrid(np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1))
-                u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / denominator
-                w = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / denominator
-                t = 1 - u - w
-                z = u * a[2] + w * b[2] + t * c[2]
-                visible = (u >= -1e-7) & (w >= -1e-7) & (t >= -1e-7) & (z > depth[y, x])
-                pixels[y[visible], x[visible]] = color
-                depth[y[visible], x[visible]] = z[visible]
-        views[view] = Image.fromarray(pixels)
-    return views
-
-
-def normalize_view_mask(image: Image.Image, reference: Image.Image) -> Image.Image:
-    """Snap generated colors to the selected Mask palette plus white background."""
-    palette = np.unique(np.asarray(reference.convert("RGB")).reshape(-1, 3), axis=0)
-    palette = palette[np.ptp(palette, axis=1) > 75]
-    if not len(palette):
-        raise ValueError("所选 Mask 中没有有效颜色")
-    palette = np.vstack((palette, [255, 255, 255]))
-    rgba = image.convert("RGBA")
-    background = Image.new("RGBA", rgba.size, "white")
-    background.alpha_composite(rgba)
-    rgb = background.convert("RGB")
-    rgb.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-    values = np.asarray(rgb)
-    _, indices = cKDTree(palette).query(values.reshape(-1, 3))
-    pixels = palette[indices].reshape(values.shape).astype(np.uint8)
-    if not np.any(pixels != 255):
-        raise ValueError("AI 生成的视图为空，请重试")
-    return Image.fromarray(pixels)
-
-
-def generate_part_model(workdir: Path, image: Image.Image | None, generation: dict, progress, *,
-                        view_source: str = "ai", snapshot: dict | None = None,
-                        part_names: list[str] | None = None, client=None, cancel_check=None,
-                        original_image: Path | None = None, prompt: str = "", review_reference=None) -> dict:
+def generate_part_model(workdir: Path, image: Image.Image, generation: dict, progress, *, client=None) -> dict:
+    """Use only the original-image cutout as Tripo image-to-model input."""
+    crop = image.info.get("mask_crop")
+    if not crop or not crop.get("source_image"):
+        raise ValueError("超级补全需要按 Mask 提取的部件原图")
     result_id = uuid4().hex
     directory = workdir / "super_completions" / result_id
     directory.mkdir(parents=True)
     image_path = directory / "input.png"
-    client = client or make_client()
-    credits = 0.0
-    view_task_id = None
-    crop = image.info.get("mask_crop") if image is not None else None
+    image.save(image_path)
     crop_path = directory / "crop.json"
-    if crop:
-        crop_path.write_text(json.dumps(crop, ensure_ascii=False, indent=2), encoding="utf-8")
-    if view_source == "direct":
-        if image is None:
-            raise ValueError("直接 Mask 建模需要所选部件的 Mask")
-        image.save(image_path)
-        progress("super_complete", 8, "直接使用所选部件 Mask 建模")
-        input_token = client.upload_file(image_path)
-        progress("super_complete", 8, "正在提交独立模型任务")
-        options = {"face_limit": generation["face_limit"]} if generation.get("face_limit") else {}
-        task_id = client.image_to_model(
-            input_token, model=generation.get("gen_model") or HIGH_POLY_MODEL,
-            texture=False, pbr=False, **options,
-        )
-        task = client.wait(task_id, lambda task: progress(
-            "super_complete", 8 + int(float(task.get("progress") or 0) * 0.87), "按原始 Mask 直接生成模型",
-        ), cancel_check)
-        credits += float(task.get("credits_consumed") or 0)
-        url = (task.get("output") or {}).get("model_url")
-        if not url:
-            raise ValueError("直接 Mask 建模成功但没有返回模型 URL")
-        progress("super_complete", 95, "下载独立模型")
-        model_path = directory / "model.glb"
-        client.download(url, model_path)
-        result = {
-            "id": result_id, "task_id": task_id, "input_image": str(image_path),
-            "model_glb": str(model_path), "credits": credits,
-            "view_source": view_source, "view_images": {}, "view_task_id": None,
-            "mask_crop": crop, "crop_json": str(crop_path) if crop else None,
-        }
-        # A diagnostic failure must not discard a successfully paid-for model.
-        progress("super_complete", 97, "估计投影视角并对比 Mask 轮廓")
-        try:
-            from .mask_projection import compare_mask_projection
-            result.update(compare_mask_projection(model_path, image, directory))
-        except Exception as exc:
-            result["comparison_error"] = f"模型已生成，轮廓对比失败：{exc}"
-        return result
-    if view_source in {"ai", "original"}:
-        if image is None:
-            raise ValueError("AI 多视图需要所选部件的 Mask")
-        reference_path = directory / "reference.png"
-        image.save(reference_path)
-        if view_source == "original":
-            if original_image is None or review_reference is None:
-                raise ValueError("原图补全需要原始参考图和确认步骤")
-            progress("super_complete", 5, "正在上传原图与部件 Mask")
-            references = [client.upload_file(original_image), client.upload_file(reference_path)]
-            progress("super_complete", 10, "按提示词补全部件参考图")
-            instruction = (
-                "image[1] 是原始彩色参考图，image[2] 是仅显示目标区域的分割 Mask，"
-                "请用 Mask 确认目标位置，保留原始参考图的颜色与造型。"
-                "只输出这个独立部件，居中、白底、轮廓完整，无其他物件和文字。"
-                f"具体要求：{prompt}"
-            )
-            reference_task = client.image_to_image(references, instruction, size="2K")
-            edited = client.wait(reference_task, lambda task: progress(
-                "super_complete", 10 + int(float(task.get("progress") or 0) * 0.15), "按原图与提示词补全部件参考图",
-            ), cancel_check)
-            url = client.image_output_url(edited)
-            if not url:
-                raise ValueError("图像补全没有返回参考图")
-            credits += float(edited.get("credits_consumed") or 0)
-            reference_path = directory / "reference-edited.png"
-            client.download(url, reference_path)
-            with Image.open(reference_path) as reference:
-                reference.verify()
-        progress("super_complete", 25 if view_source == "original" else 5, "正在生成正面、左侧、背面和右侧视图")
-        reference_token = client.upload_file(reference_path)
-        view_start = 25 if view_source == "original" else 5
-        progress("super_complete", view_start, "正在提交多视图任务")
-        view_task_id = client.image_to_multiview(reference_token)
-        view_task = client.wait(view_task_id, lambda task: progress(
-            "super_complete", view_start + int(float(task.get("progress") or 0) * (40 - view_start) / 100),
-            "AI 正在生成正面、左侧、背面和右侧视图",
-        ), cancel_check)
-        credits += float(view_task.get("credits_consumed") or 0)
-        urls = (view_task.get("output") or {}).get("generate_multiview_image") or {}
-        if not all(urls.get(f"{view}_view_url") for view in VIEW_NAMES):
-            raise ValueError("AI 多视图结果不完整，需要正面、左侧、背面和右侧四张图")
-        views = {}
-        for view in VIEW_NAMES:
-            raw = directory / f"{view}_raw.png"
-            client.download(urls[f"{view}_view_url"], raw)
-            with Image.open(raw) as generated:
-                views[view] = generated.convert("RGB") if view_source == "original" else normalize_view_mask(generated, image)
-    elif view_source == "model":
-        progress("super_complete", 5, "正在从当前模型渲染四个角度的 Mask")
-        views = render_part_views(snapshot, part_names)
-    else:
-        raise ValueError("无效的多视图来源")
-    paths = {}
-    inputs = []
-    preview = Image.new("RGB", (1024, 1024), "white")
-    for i, view in enumerate(VIEW_NAMES):
-        progress("super_complete", 40 + i, "正在上传多视图")
-        path = directory / f"{view}.png"
-        views[view].save(path)
-        paths[view] = str(path)
-        inputs.append({view: client.upload_file(path)})
-        tile = ImageOps.contain(views[view], (512, 512))
-        preview.paste(tile, ((i % 2) * 512 + (512 - tile.width) // 2, (i // 2) * 512 + (512 - tile.height) // 2))
-    preview.save(image_path)
-    if view_source == "original":
-        review_reference(result_id)
-    progress("super_complete", 45, "使用四张多视图生成模型")
+    crop_path.write_text(json.dumps(crop, ensure_ascii=False, indent=2), encoding="utf-8")
+    client = client or make_client()
+    progress("super_complete", 8, "上传按 Mask 提取的部件原图")
+    input_token = client.upload_file(image_path)
     options = {"face_limit": generation["face_limit"]} if generation.get("face_limit") else {}
-    task_id = client.multiview_to_model(
-        inputs, model=generation.get("gen_model") or HIGH_POLY_MODEL,
+    task_id = client.image_to_model(
+        input_token, model=generation.get("gen_model") or HIGH_POLY_MODEL,
         texture=False, pbr=False, **options,
     )
     task = client.wait(task_id, lambda task: progress(
-        "super_complete", 45 + int(float(task.get("progress") or 0) * 0.5), "按多视图 Mask 生成独立模型",
-    ), cancel_check)
+        "super_complete", 8 + int(float(task.get("progress") or 0) * 0.87), "Tripo 正在根据部件原图生成模型",
+    ))
     url = (task.get("output") or {}).get("model_url")
     if not url:
-        raise ValueError("超级补全任务成功但没有返回模型 URL")
+        raise ValueError("部件原图建模成功但没有返回模型 URL")
     progress("super_complete", 95, "下载独立模型")
     model_path = directory / "model.glb"
     client.download(url, model_path)
-    return {
+    result = {
         "id": result_id, "task_id": task_id, "input_image": str(image_path),
-        "model_glb": str(model_path), "credits": credits + float(task.get("credits_consumed") or 0),
-        "view_source": view_source, "view_images": paths, "view_task_id": view_task_id,
-        "mask_crop": crop, "crop_json": str(crop_path) if crop else None,
+        "model_glb": str(model_path), "credits": float(task.get("credits_consumed") or 0),
+        "view_source": "original", "source_image": crop["source_image"],
+        "mask_crop": crop, "crop_json": str(crop_path),
     }
+    try:
+        result.update(input_alignment_artifacts(workdir, result))
+    except (ValueError, OSError) as exc:
+        result["input_alignment_error"] = str(exc)
+    # Compare against the selection silhouette, never colors/textures of the original.
+    reference = image.info.get("selection_mask")
+    if reference is not None:
+        progress("super_complete", 97, "对比所选部件的 Mask 轮廓")
+        try:
+            from .mask_projection import compare_mask_projection
+            result.update(compare_mask_projection(model_path, reference, directory))
+        except Exception as exc:
+            result["comparison_error"] = f"模型已生成，轮廓对比失败：{exc}"
+    return result

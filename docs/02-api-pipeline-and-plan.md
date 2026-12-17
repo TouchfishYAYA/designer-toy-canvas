@@ -1,14 +1,14 @@
 # 真实 API 链路与实现计划
 
-本文是项目当前唯一的链路基准。代码以 `core/tripo_client.py`、`core/chatseg.py`、`core/pipeline_smart.py` 和 `backend/smart_app/main.py` 为准。
+本文是项目当前唯一的链路基准。代码以 `core/tripo_client.py`、`core/llm.py`、`core/pipeline_smart.py` 和 `backend/smart_app/main.py` 为准。
 
 ## 1. 产品链路
 
 ```text
-上传图片
-  → H/P 系列图生 3D（可控面数）
-  → 路径 A：smartsegment(model) 智能分割
-  → 路径 B：同时上传分割图 → mesh/segment(v2, ref_image) 网格分割
+上传原图
+  → OpenAI 识别部件并生成 Mask（同时上传分割图时直接使用上传 Mask）
+  → H/P 系列根据原图生成 3D（可控面数）
+  → mesh/segment(v2, input=建模任务 ID, ref_image=Mask 文件 token)
   → 可选：智能 UV（POST /mesh/uv 重展）
   → 可选：为当前分割结果生成贴图
   → 对话调整 Mask → mesh/segment(v2.0-20260430) 重分割
@@ -89,22 +89,25 @@
 - `mask_url`：分割示意图
 - `prompt`：语义标签
 
-高模和低模都使用 `seg_type=model`，因为这能保留图生 3D 阶段的面数控制。重新智能分割复用同一个基模 token，不重新建模。
+此 smartsegment 路径仅供旧脚本兼容。工作台首轮和「重新分割」均使用 OpenAI 从上传原图生成 Mask，再调用 `mesh/segment(ref_image)`；重新分割复用基模生成任务，不重新建模。
 
 ### 2.4 上传分割图 / 对话调整 Mask
 
 对话生成 Mask 使用两段式正式链路：
 
-1. `POST https://api.openai.com/v1/chat/completions`：OpenAI 视觉模型读取与
-   3D 模型视角对齐的参考图、历史标签和累计用户指令，输出英文部件标签；
-2. `POST /v3/generation/image-to-image`：把同一参考图、严格纯色 Mask 提示词
-   和标签交给 `banana_pro`，生成 2048×2048 PNG；
-3. 下载 Mask 候选，标签、消息和候选路径写入 `manifest.json`；
+1. `POST https://api.openai.com/v1/chat/completions`：OpenAI 视觉模型读取用户
+   上传的原图、历史标签和累计用户指令，输出英文部件标签；
+2. `POST https://api.openai.com/v1/images/edits`：把同一张上传原图、严格纯色
+   Mask 提示词和标签交给 `OPENAI_IMAGE_MODEL`（默认 `gpt-image-2.5-sunburst`），
+   使用 `size=auto`、`quality=high` 生成 PNG，并要求保持原图比例、构图和视角；
+3. 解码并验证 Mask 候选，标签、消息、来源、模型和图片 usage 写入 `manifest.json`；
 4. 用户继续对话时重新整理累计要求并生成下一版候选。
 
-这里不能改用 `text-to-image`：它不接收参考图，生成结果无法保持主体轮廓和视角。
+生成 Mask 始终使用上传原图，不使用 Tripo 建模渲染图；缺少原图时明确报错。
+OpenAI 单独计费，不增加 Tripo 积分。图片生成失败可从对话入口重试。
+接口参考：[OpenAI 图片生成与编辑文档](https://developers.openai.com/api/docs/guides/image-generation)。
 
-Mask 有两个来源：首屏直接上传分割图，或通过对话生成候选。两者采用时都调用：
+Mask 有三个来源：「开始创造」自动生成、首屏直接上传分割图，或通过对话生成候选。采用时都调用：
 
 `POST /v3/mesh/segment`
 
@@ -118,6 +121,17 @@ Mask 有两个来源：首屏直接上传分割图，或通过对话生成候选
 ```
 
 必须使用 `v2.0-20260430`。`input` 优先使用原始建模任务 ID，以保持参考图与模型朝向一致。提供 `ref_image` 后，产品界面不再展示粒度和连通域参数；客户端同时显式关闭按连通性继续拆碎，兼容服务端曾出现的二次碎片化行为。
+
+首屏「开始创造」的完整链路：
+
+```text
+原图 + 拆分描述/粒度 → OpenAI 标签 → OpenAI Images Edits → Mask PNG
+原图 → Tripo image-to-model → generation task_id
+Mask PNG → Tripo files → mask file_token
+generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
+```
+
+首轮不调用 `smartsegment`。OpenAI Mask 失败时停止，不启动 Tripo 建模。
 
 首屏上传两张图时的完整链路：
 
@@ -194,10 +208,10 @@ generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
 
 ## 3. 本地后端 API
 
-- `POST /api/projects`：上传参考原图及可选 `mask_image`；有 Mask 时直接走 v2 网格分割，否则走智能分割
+- `POST /api/projects`：上传参考原图及可选 `mask_image`；未上传 Mask 时先调用 OpenAI 从原图生成 Mask，然后原图建模并按 Mask 执行 v2 网格分割
 - `GET /api/projects/{id}`：读取完整项目快照
 - `GET /api/projects/{id}/events`：SSE 进度
-- `POST /api/projects/{id}/resegment`：复用基模重新智能分割
+- `POST /api/projects/{id}/resegment`：按提示词/粒度从上传原图生成新的 OpenAI Mask，再复用基模按 Mask 分割
 - `POST /api/projects/{id}/mask-chat`：对话生成 Mask
 - `GET /api/projects/{id}/mask-candidate/{index}`：读取/下载 Mask PNG
 - `POST /api/projects/{id}/segment-with-mask`：用当前 Mask 重分割

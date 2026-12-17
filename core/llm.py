@@ -1,15 +1,14 @@
-"""OpenAI 官方视觉对话：把多轮拆分要求整理为英文部件标签。
-
-这只是对话调 Mask 的第一段；第二段由 Tripo banana_pro image-to-image
-根据参考图和标签生成纯色色块分割图。
-"""
+"""OpenAI 视觉对话整理部件标签，图片编辑接口从上传原图生成纯色 Mask。"""
 from __future__ import annotations
 
 import base64
+import binascii
+import io
 import mimetypes
 from pathlib import Path
 
 import httpx
+from PIL import Image, ImageOps
 
 from . import config
 from .errors import TripoError
@@ -162,3 +161,50 @@ def chat_completion(payload: dict) -> str | None:
     if raw is not None and not isinstance(raw, str):
         raise TripoError("OpenAI 助手文本格式异常")
     return raw
+
+def generate_mask(image_path: str | Path, prompt: str) -> tuple[bytes, dict]:
+    """将原图提交到 Images Edits，返回经验证的 PNG 和 OpenAI usage。"""
+    if not ready():
+        raise TripoError("未配置 OPENAI_API_KEY", suggestion="在 .env 中设置 OpenAI 官方 API Key")
+    # 统一格式和 EXIF 方向，避免上传格式影响 API 对原图的读取。
+    with Image.open(image_path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGBA")
+        background = Image.new("RGBA", image.size, "white")
+        background.alpha_composite(image)
+        buffer = io.BytesIO()
+        background.convert("RGB").save(buffer, format="PNG")
+    try:
+        response = httpx.post(
+            f"{config.OPENAI_BASE_URL}/images/edits",
+            headers={"Authorization": f"Bearer {config.OPENAI_API_KEY}"},
+            data={
+                "model": config.OPENAI_IMAGE_MODEL,
+                "prompt": prompt,
+                "size": "auto",
+                "quality": "high",
+                "output_format": "png",
+                "n": "1",
+            },
+            files={"image": ("original.png", buffer.getvalue(), "image/png")},
+            timeout=httpx.Timeout(600.0, connect=30.0),
+            proxy=config.resolve_proxy(),
+            follow_redirects=True,
+        )
+    except httpx.HTTPError as exc:
+        raise TripoError(
+            f"OpenAI Mask 生成请求失败: {exc}",
+            suggestion="检查网络、代理与 OPENAI_BASE_URL，然后重试",
+        ) from exc
+    if response.status_code != 200:
+        raise TripoError(f"OpenAI 图片编辑 HTTP {response.status_code}: {response.text[:300]}")
+    try:
+        payload = response.json()
+        encoded = payload["data"][0]["b64_json"]
+        data = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(data)) as generated:
+            generated.load()
+            output = io.BytesIO()
+            generated.convert("RGB").save(output, format="PNG")
+    except (KeyError, IndexError, TypeError, ValueError, binascii.Error, OSError) as exc:
+        raise TripoError("OpenAI 图片编辑未返回有效的 Mask 图片，请重试") from exc
+    return output.getvalue(), payload.get("usage") or {}

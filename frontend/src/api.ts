@@ -8,8 +8,10 @@ export interface PartInfo {
 }
 
 export interface Revision {
+  dovetail_cuts?: DovetailCut[];
+  dovetail_sources?: Record<string, string>;
   super_result_id?: string;
-  alignment?: { placement?: SuperPlacement };
+  alignment?: { placement?: SuperPlacement; automatic?: { version?: number } };
   name: string;
   task_id: string;
   part_names: string[] | null;
@@ -24,6 +26,23 @@ export interface Revision {
   uv_render?: string | null;
   parts: PartInfo[];
   credits: number;
+}
+
+export interface DovetailCut {
+  a: string; b: string; center: number[]; radius: number;
+  n: number[]; u: number[]; v: number[]; keyed: boolean;
+}
+
+export interface DovetailMesh {
+  name: string; source: string; positions: number[]; indices: number[];
+}
+
+export function saveDovetail(snap: ProjectSnapshot, partNames: string[], meshes: DovetailMesh[], cuts: DovetailCut[]): Promise<ProjectSnapshot> {
+  return request(`/api/projects/${snap.id}/dovetail`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ round_name: snap.active_round, revision_name: snap.active_revision,
+      part_merges: snap.rounds.find(r => r.name === snap.active_round)?.part_merges ?? [], part_names: partNames, meshes, cuts }),
+  });
 }
 
 export interface SegmentRound {
@@ -64,13 +83,12 @@ export interface MaskChat {
   credits?: number;
 }
 
-export type SuperViewSource = "ai" | "model" | "direct" | "original";
 export type SuperReference = { id: string; label: string; approved: boolean };
 
 export interface ProjectSnapshot {
   super_reference?: SuperReference | null;
   super_batch_results?: string[];
-  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: SuperViewSource;
+  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: string;
     comparison?: { iou: number }; comparison_error?: string; crop_json?: string | null }[];
   id: string;
   name: string;
@@ -96,6 +114,11 @@ export interface Settings {
   mock: boolean;
   has_key: boolean;
   openai_ready: boolean;
+  openai_has_key?: boolean;
+  openai_key_masked?: string | null;
+  openai_base_url?: string;
+  openai_model?: string;
+  openai_image_model?: string;
   smart_uv_ready?: boolean;
   smart_uv_staging?: boolean;
   key_masked: string | null;
@@ -127,7 +150,7 @@ export interface SegmentOptions {
 
 export type ModelQuality = "high" | "low";
 
-/** 创建项目：可选上传分割图；有 Mask 走 mesh/segment v2，否则走 smartsegment。 */
+/** 创建项目：原图先生成 OpenAI Mask，再建模并以 ref_image 分割；可直接上传 Mask。 */
 export async function createProject(
   image: File,
   options: SegmentOptions & {
@@ -186,10 +209,10 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
   });
 }
 
-export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: SuperViewSource = "ai", prompt = ""): Promise<void> {
+export async function superComplete(project: ProjectSnapshot, partNames: string[]): Promise<void> {
   await request(`/api/projects/${project.id}/super-complete`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource, prompt }),
+    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision }),
   });
 }
 
@@ -205,7 +228,7 @@ export interface SuperPlacement {
   scale: number;
 }
 
-export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop", placement?: SuperPlacement): string =>
+export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop" | "input-alignment" | "input-original" | "input-transform" | "alignment-report", placement?: SuperPlacement): string =>
   `/api/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
 
 export const applySuperResult = (projectId: string, resultId: string, placement: SuperPlacement): Promise<ProjectSnapshot> =>
@@ -418,6 +441,14 @@ export async function exportAndDownload(
 }
 
 export const getSettings = (): Promise<Settings> => request("/api/settings");
+
+export const saveOpenAISettings = (settings: {
+  api_key: string; base_url: string; model: string; image_model: string; clear_key?: boolean;
+}): Promise<Settings> => request("/api/settings/openai", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(settings),
+});
 
 export const saveApiKey = (apiKey: string, region?: Exclude<TripoRegion, "custom">): Promise<Settings & { ok: boolean }> =>
   request("/api/settings/api-key", {

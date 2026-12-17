@@ -44,6 +44,80 @@ html, body {
     var(--bg);
 }
 #viewport canvas { display: block; }
+#viewport.cutting canvas { cursor: crosshair; }
+.cut-stroke-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cut-stroke-overlay line { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 7 4; }
+#right-panels {
+  position: absolute;
+  z-index: 28;
+  top: 146px;
+  right: 20px;
+  width: 280px;
+  max-height: calc(100% - 246px);
+  display: grid;
+  gap: 10px;
+  overflow: auto;
+  border-radius: var(--radius);
+}
+#dovetail-panel, #part-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  backdrop-filter: blur(16px);
+}
+#dovetail-title { margin: 0 0 10px; font-size: 14px; }
+.dovetail-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.dovetail-actions button { padding-inline: 6px; white-space: nowrap; }
+#cut-guide {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+#cut-cancel { flex-shrink: 0; }
+#key-panel {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.key-panel-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+#key-fields { margin: 12px 0; padding: 0; border: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#key-fields label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+#key-fields input[type="number"] {
+  width: 100%; min-width: 0; padding: 9px 10px; color: var(--text); font: inherit;
+  background: var(--bg); border: 1px solid var(--border-strong); border-radius: 8px; color-scheme: dark;
+}
+#key-fields input[type="number"]:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+#key-fields input[type="checkbox"] { accent-color: var(--accent); }
+#key-fields .key-flip { grid-column: 1 / -1; flex-direction: row; align-items: center; }
+#key-apply { width: 100%; margin-top: 8px; }
+#key-note.error { color: var(--error); }
+.has-mask-view #viewport { left: 32%; }
+#mask-view-panel {
+  position: absolute; left: 16px; top: 148px; bottom: 108px;
+  width: calc(32% - 24px); z-index: 20;
+  display: flex; flex-direction: column; gap: 10px; padding: 14px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.mask-view-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#mask-view-panel p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
+#mask-viewport { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+#mask-viewport canvas { display: block; cursor: crosshair; touch-action: none; max-width: 100%; max-height: 100%; }
+#mask-viewport canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 720px) {
+  .has-mask-view #viewport { left: 0; bottom: 42%; }
+  #mask-view-panel { top: auto; left: 10px; bottom: 110px; height: calc(42% - 110px); width: calc(100% - 20px); min-height: 140px; padding: 8px; gap: 4px; }
+  #mask-view-panel p { font-size: 10px; }
+  #mask-view-panel .mask-view-head b { font-size: 12px; }
+}
 .selection-marquee {
   position: fixed;
   z-index: 100;
@@ -590,20 +664,6 @@ input:focus, select:focus { border-color: var(--accent); }
 
 /* ---------- 部件浮卡 ---------- */
 
-#part-card {
-  position: absolute;
-  z-index: 26;
-  right: 20px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 232px;
-  padding: 14px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  backdrop-filter: blur(16px);
-  box-shadow: 0 14px 50px rgba(9, 9, 4, 0.55);
-}
 .part-head { display: flex; align-items: center; gap: 8px; }
 .part-head b { flex: 1; font-size: 14px; word-break: break-all; }
 .swatch {
@@ -833,7 +893,7 @@ input:focus, select:focus { border-color: var(--accent); }
 
 /* ---------- 设置 ---------- */
 
-#settings-overlay {
+#settings-overlay, .settings-overlay {
   position: fixed;
   z-index: 120;
   inset: 0;
@@ -944,12 +1004,15 @@ input:focus, select:focus { border-color: var(--accent); }
   left: 50%;
   right: auto;
   transform: translateX(-50%);
-  width: auto;
+  width: max-content;
   max-width: calc(100vw - 210px);
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 10px;
   padding: 9px 12px;
 }
 #action-bar .primary { min-width: 154px; }
+#action-bar > button, #view-tools { flex-shrink: 0; white-space: nowrap; }
 #view-tools { border-right: 1px solid var(--border); padding-right: 10px; }
 #view-tools .slider-wrap { font-size: 13px; color: var(--text); }
 #explode { width: min(190px, 22vw); }
@@ -984,14 +1047,14 @@ input:focus, select:focus { border-color: var(--accent); }
 @media (max-width: 860px) {
   #guide-btn { width: 124px; height: 62px; left: 8px; bottom: 6px; }
   #guide-btn span { font-size: 10px; letter-spacing: 0; }
-  #action-bar { left: 140px; right: 10px; transform: none; max-width: none; }
+  #action-bar { left: 140px; right: 10px; transform: none; width: auto; max-width: none; }
 }
 
 @media (max-width: 720px) {
   .topbar-sub { display: none; }
   #phase-rail span { font-size: 0; padding: 5px; }
   #phase-rail i { font-size: 10px; }
-  #part-card { right: 10px; width: 200px; }
+  #right-panels { top: 126px; right: 10px; width: min(250px, 52vw); max-height: calc(100% - 256px); }
   #explode { width: 110px; }
   #action-bar { flex-wrap: wrap; justify-content: center; }
   #mask-chat-panel {

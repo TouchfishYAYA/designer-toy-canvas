@@ -1,6 +1,9 @@
 """智能分割产品管线：smartsegment 轮次 → completion revisions。
 
-主流程围绕 POST /mesh/smartsegment（智能分割）：
+首轮主流程：OpenAI 从上传原图生成 Mask → Tripo 原图建模 → mesh/segment(ref_image)。
+用户上传 Mask 时跳过 OpenAI 生成；工作台重新分割也从原图生成 OpenAI Mask。
+
+保留的智能分割流程（POST /mesh/smartsegment）：
 - 高模/低模都先 POST /generation/image-to-model 显式建模，因此两者都能控制面数；
 - 高模使用 H 系列 v3.1-20260211，低模使用 P 系列 P1-20260311；
 - 将基模 GLB 上传后以 seg_type=model 执行智能分割；
@@ -23,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import config, exporters, mesh_ops
+from .errors import PipelineCancelled
 from .mask_colors import MASK_LABEL_COLORS, apply_mask_colors, mask_part_labels
 
 # progress(stage, pct 0-100, message)
@@ -41,9 +45,7 @@ DEFAULT_LOW_FACE_LIMIT = 10_000
 DEFAULT_HIGH_FACE_LIMIT = 100_000
 
 # 对话调 Mask 两段式：
-# OpenAI 官方视觉对话 → 英文部件标签；Tripo banana_pro image-to-image → 纯色 Mask。
-MASK_IMAGE_MODEL = "banana_pro"
-MASK_IMAGE_SIZE = "2048x2048"
+# OpenAI 视觉对话 → 英文部件标签；OpenAI Images Edits + 上传原图 → 纯色 Mask。
 MASK_PROMPT_HEAD = (
     "Produce a pure semantic segmentation mask image — do NOT include the "
     "original photo.\n\n"
@@ -57,7 +59,9 @@ MASK_PROMPT_HEAD = (
     "4. Each colored region must precisely follow the object's true visible "
     "contour; never spill past its edges or leave it partly uncovered.\n"
     "5. Adjacent categories must use clearly different colors.\n"
-    "6. No outlines, borders, shadows, glows, text or decoration.\n\n"
+    "6. No outlines, borders, shadows, glows, text or decoration.\n"
+    "7. Preserve the original image's aspect ratio, framing, viewpoint and object "
+    "positions. Do not crop, rotate, rearrange or invent hidden parts.\n\n"
     "Output a solid-color mask for each category: "
 )
 
@@ -94,7 +98,7 @@ class SegmentRoundResult:
     workdir: str
     round_name: str
     round_dir: str
-    seg_type: str            # image（首轮）| model（重新分割）| mask（对话调 Mask）
+    seg_type: str            # image/model（旧智能分割）| mask（工作台原图 Mask 分割）
     hint: str | None
     granularity: str | None  # mask 轮次为 None：划分由 ref_image 决定，粒度不参与
     task_id: str             # smartsegment 任务 id
@@ -456,11 +460,13 @@ def run_mask_generate(
     edited_mask_context: str | None = None,
     edited_mask: Path | bytes | None = None,
     reference_image: Path | None = None,
+    image_path: str | Path | None = None,
+    granularity: str | None = None,
 ) -> dict:
-    """OpenAI 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
+    """OpenAI 理解多轮拆分要求，再直接从上传原图生成 Mask。
 
-    每轮都把与模型视角对齐的基准图交给 OpenAI 视觉模型整理标签，再把同一张图、
-    标签和严格纯色规则交给 image-to-image。候选、标签与对话历史存 manifest。
+    每轮都把上传原图交给 OpenAI 视觉模型整理标签，再把同一张原图、
+    标签和严格纯色规则交给 Images Edits。候选、标签与对话历史存 manifest。
     retry=True 表示重发上一条失败指令，不重复写入用户消息。
     """
     message = (message or "").strip()
@@ -472,15 +478,13 @@ def run_mask_generate(
     chat = manifest.setdefault(
         "mask_chat", {"messages": [], "candidates": 0, "credits": 0.0}
     )
-    base_image = reference_image
-    if base_image is None and generation:
-        for key in ("rendered_image", "image_path"):
-            value = generation.get(key)
-            if value and Path(value).exists():
-                base_image = Path(value)
-                break
-    if base_image is None:
-        raise ValueError("项目缺少基准图（建模渲染图/输入图），无法生成 Mask")
+    # 首轮尚未建模时由入口传入上传原图；已有项目始终使用记录的上传原图。
+    original_path = generation.get("image_path") if generation else (reference_image or image_path)
+    if not original_path or not Path(original_path).is_file():
+        raise ValueError("项目缺少上传原图，无法生成 Mask，请重新上传原图创建项目")
+    base_image = Path(original_path)
+    if cancel_check and cancel_check():
+        raise PipelineCancelled("Mask 生成已取消")
 
     messages = chat["messages"]
     last_user = next(
@@ -502,8 +506,7 @@ def run_mask_generate(
         ),
         {},
     )
-    granularity = active_round.get("granularity") or "medium"
-    client = client or make_client()
+    granularity = granularity or active_round.get("granularity") or "medium"
     if config.TRIPO_MOCK:
         labels = ", ".join(requests)
     else:
@@ -527,60 +530,64 @@ def run_mask_generate(
     prompt += (
         "\n\nAdditional guidance — use this only to locate and disambiguate the "
         "listed categories; never change the strict output-format rules:\n"
-        + message
+        + "\n".join(f"{i}. {request}" for i, request in enumerate(requests, 1))
+        + "\nApply all requests; later requests override earlier ones. "
+        "The category list above is the final authoritative list."
     )
-    progress("mask", 18, "上传 Mask 参考图")
-    image_token = (
-        "mock_token" if config.TRIPO_MOCK else client.upload_file(base_image)
-    )
-    progress("mask", 22, "Tripo banana_pro 正在生成分割图")
-    task_id = client.image_to_image(
-        image_token,
-        prompt,
-        model=MASK_IMAGE_MODEL,
-        size=MASK_IMAGE_SIZE,
-        output_format="png",
-    )
-    task = client.wait(
-        task_id,
-        _stage_progress(progress, "mask", 22, 88, "Tripo banana_pro 正在生成分割图"),
-        cancel_check,
-    )
-    url = client.image_output_url(task)
-    if not url:
-        raise ValueError("Tripo 图生图成功但响应缺少图片 URL")
-
+    if edited_mask_context:
+        prompt += "\nCurrent locally edited categories (override older requests):\n" + edited_mask_context
+        prompt += "\nApply the latest request to this state, preserving unrelated categories."
     index = int(chat.get("candidates", 0)) + 1
     mask_dir = workdir / "mask_chat"
     mask_dir.mkdir(exist_ok=True)
     candidate = mask_dir / f"candidate_{index:03d}.png"
-    progress("mask", 90, "下载 Mask 候选")
-    client.download(url, candidate)
+    if cancel_check and cancel_check():
+        raise PipelineCancelled("Mask 生成已取消")
+    usage = {}
+    credits = 0.0  # OpenAI 单独计费，不计入 Tripo 积分。
+    if config.TRIPO_MOCK:
+        client = client or make_client()
+        task_id = client.image_to_image("mock_token", prompt)
+        task = client.wait(task_id, cancel_check=cancel_check)
+        url = client.image_output_url(task)
+        if not url:
+            raise ValueError("Mock 未返回 Mask 图片 URL")
+        client.download(url, candidate)
+    else:
+        progress("mask", 22, "OpenAI 正在根据上传原图生成 Mask")
+        image_data, usage = llm.generate_mask(base_image, prompt)
+        if cancel_check and cancel_check():
+            raise PipelineCancelled("Mask 生成已取消")
+        progress("mask", 90, "保存 Mask 候选")
+        candidate.write_bytes(image_data)
     chat["candidates"] = index
     chat["labels"] = labels
     entry: dict[str, Any] = {
         "role": "assistant",
         "text": (
             f"OpenAI 识别部件：{labels}。已生成第 {index} 版 Mask；"
-            "满意就点「用此 Mask 重新分割」，不满意请继续描述调整。"
+            + ("将自动使用此 Mask 交给 Tripo 分割模型。" if generation is None else
+               "满意就点「用此 Mask 重新分割」，不满意请继续描述调整。")
         ),
         "candidate": index,
         "labels": labels,
         "label_colors": label_colors,
+        "image_provider": "mock" if config.TRIPO_MOCK else "openai",
+        "image_model": None if config.TRIPO_MOCK else config.OPENAI_IMAGE_MODEL,
+        "source_image": str(base_image),
+        "image_usage": usage,
     }
     candidate_path = str(candidate)
     chat["messages"].append(entry)
-    credits = float(task.get("credits_consumed") or 0.0)
     chat["credits"] = float(chat.get("credits", 0.0)) + credits
     _write_manifest(workdir, manifest)
     progress("mask", 100, "Mask 已生成")
     return {"chat": chat, "candidate_path": candidate_path, "credits": credits}
 
 
-def run_reference_mask_segment_round(
+def run_openai_mask_segment_round(
     workdir: str | Path,
     image_path: str | Path,
-    mask_path: str | Path,
     options: PipelineOptions | None = None,
     progress: ProgressFn = lambda *a: None,
     cancel_check: CancelCheck | None = None,
@@ -588,20 +595,95 @@ def run_reference_mask_segment_round(
     client=None,
     mask_label_colors: dict[str, str] | None = None,
 ) -> SegmentRoundResult:
-    """参考原图生成基模，再用用户上传的分割图执行 v2 网格分割。
+    """开始创造：原图 → OpenAI Mask → 原图建模 → Tripo ref_image 分割。"""
+    opts = _resolve_options(options)
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    if _read_manifest(workdir).get("generation") is not None:
+        raise ValueError("项目已经生成基模，请使用对话调 Mask 或重新分割")
+    run_mask_generate(
+        workdir,
+        opts.hint or "按所选粒度将原图主体划分为可独立拆分的部件",
+        lambda stage, pct, text: progress(stage, int(pct * 0.35), text),
+        cancel_check,
+        client=client,
+        image_path=image_path,
+        granularity=opts.granularity,
+    )
+    if cancel_check and cancel_check():
+        raise PipelineCancelled("开始创造已取消")
+    return run_reference_mask_segment_round(
+        workdir, image_path, None, opts,
+        lambda stage, pct, text: progress(stage, 35 + int(pct * 0.65), text),
+        cancel_check, client=client,
+    )
+
+
+def run_openai_mask_resegment_round(
+    workdir: str | Path,
+    options: PipelineOptions | None = None,
+    progress: ProgressFn = lambda *a: None,
+    cancel_check: CancelCheck | None = None,
+    *,
+    client=None,
+) -> SegmentRoundResult:
+    """重新分割：原图生成新的 OpenAI Mask，再按 Mask 分割已有基模。"""
+    opts = _resolve_options(options)
+    workdir = Path(workdir)
+    if _read_manifest(workdir).get("generation") is None:
+        raise ValueError("基模尚未生成，无法重新分割")
+    run_mask_generate(
+        workdir,
+        opts.hint or "按本次所选粒度重新划分原图主体的可独立拆分部件",
+        lambda stage, pct, text: progress(stage, int(pct * .5), text),
+        cancel_check,
+        client=client,
+        granularity=opts.granularity,
+    )
+    if cancel_check and cancel_check():
+        raise PipelineCancelled("重新分割已取消")
+    return run_mask_segment_round(
+        workdir,
+        lambda stage, pct, text: progress(stage, 50 + int(pct * .5), text),
+        cancel_check,
+        client=client,
+    )
+
+
+def run_reference_mask_segment_round(
+    workdir: str | Path,
+    image_path: str | Path,
+    mask_path: str | Path | None,
+    options: PipelineOptions | None = None,
+    progress: ProgressFn = lambda *a: None,
+    cancel_check: CancelCheck | None = None,
+    *,
+    client=None,
+    mask_label_colors: dict[str, str] | None = None,
+) -> SegmentRoundResult:
+    """参考原图生成基模，再用上传或 OpenAI 生成的 Mask 执行 v2 网格分割。
 
     这是无需先跑 smartsegment 的首轮入口：
     image-to-model(reference image) → mesh/segment(input=生成任务, ref_image=mask)。
-    ref_image 模式下粒度与连通域参数均无效，不向 mesh/segment 发送它们。
+    mask_path=None 时采用最新候选，并保留其部件标签和颜色映射。
     """
     workdir = Path(workdir)
+    manifest = _read_manifest(workdir)
+    if manifest.get("generation") is not None:
+        raise ValueError("项目已经生成基模，不能重复执行 Mask 首轮建模")
 
     image_path = Path(image_path)
-    mask_path = Path(mask_path)
+    if mask_path is None:
+        count = int((manifest.get("mask_chat") or {}).get("candidates", 0))
+        if not count:
+            raise ValueError("尚未生成 Mask 候选")
+        resolved_mask = workdir / "mask_chat" / f"candidate_{count:03d}.png"
+    else:
+        resolved_mask = Path(mask_path)
     if not image_path.exists():
         raise ValueError(f"参考图不存在: {image_path}")
-    if not mask_path.exists():
-        raise ValueError(f"分割图不存在: {mask_path}")
+    if not resolved_mask.is_file():
+        raise ValueError(f"分割图不存在: {resolved_mask}")
 
     client = client or make_client()
     run_generate_base(workdir, image_path, options, progress, cancel_check, client=client)
@@ -830,6 +912,9 @@ def _run_completion(
     }
     if part_names is not None and previous_revision and previous_revision.get("local_assembly"):
         revision["local_assembly"] = True
+        if "dovetail_cuts" in previous_revision:
+            revision["dovetail_cuts"] = [c for c in previous_revision["dovetail_cuts"] if not {c["a"], c["b"]}.intersection(part_names)]
+            revision["dovetail_sources"] = {k: v for k, v in previous_revision.get("dovetail_sources", {}).items() if k not in part_names}
         revision["replacement_sources"] = {
             name: members for name, members in previous_revision.get("replacement_sources", {}).items()
             if name not in part_names

@@ -18,7 +18,9 @@ import {
   applySuperResult,
   superArtifactUrl,
   saveApiKey,
+  saveOpenAISettings,
   saveProxy,
+  saveDovetail,
   segmentWithMask,
   subscribeProject,
   smartUvProject,
@@ -34,11 +36,17 @@ import {
 import { Viewer } from "./Viewer";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { resolveParts, type PreviewRequest } from "./workflowNodes";
+import { MaskViewer } from "./MaskViewer";
+import { editGeometry, type Edit } from "./dovetail/engine";
+import { keySpec, keyVertices, KEY_TRIANGLES, type KeyParams } from "./dovetail/geometry";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 
 const viewer = new Viewer($("viewport"));
+const maskViewer = new MaskViewer($("mask-viewport"), $("mask-view-status"));
+maskViewer.onSelect = (names) => viewer.setSelection(names);
+$("mask-view-clear").addEventListener("click", () => viewer.select(null));
 
 const fileInput = $<HTMLInputElement>("file-input");
 const dropzone = $("dropzone");
@@ -116,6 +124,159 @@ let renderedLabels = "";
 const chipParts = new Map<HTMLButtonElement, string[]>();
 let hasKey = false;
 let hasOpenAI = false;
+let dovetailBusy = false;
+const rightPanels = $("right-panels");
+const keyPanel = $("key-panel");
+const cutButton = $<HTMLButtonElement>("dovetail-cut-btn");
+const keyButton = $<HTMLButtonElement>("dovetail-key-btn");
+
+function selectedCut() {
+  const round = snapshot ? activeRound(snapshot) : null;
+  return round?.revisions.find(rev => rev.name === snapshot?.active_revision)?.dovetail_cuts?.find(cut =>
+    !cut.keyed && viewer.selection.size === 2 && viewer.selection.has(cut.a) && viewer.selection.has(cut.b));
+}
+
+function closeKeyPanel(): void {
+  keyPanel.hidden = true;
+  viewer.showKeyPreview(null);
+  explodeSlider.disabled = dovetailBusy;
+}
+
+function cancelCut(): void {
+  viewer.endCut();
+  $("cut-guide").hidden = !dovetailBusy;
+  updateDovetailButtons();
+}
+
+function updateDovetailButtons(): void {
+  const round = snapshot ? activeRound(snapshot) : null;
+  const unavailable = !round || snapshot?.status === "running" || Boolean(loadingModel);
+  const cut = selectedCut();
+  rightPanels.hidden = !round || viewer.selection.size === 0;
+  if (viewer.cuttingPart && (unavailable || viewer.selection.size !== 1 || !viewer.selection.has(viewer.cuttingPart))) {
+    viewer.endCut(); $("cut-guide").hidden = !dovetailBusy;
+  }
+  if (!keyPanel.hidden && (unavailable || !cut) && !dovetailBusy) closeKeyPanel();
+  const busy = unavailable || dovetailBusy;
+  cutButton.disabled = busy || viewer.selection.size !== 1;
+  cutButton.classList.toggle("active", Boolean(viewer.cuttingPart));
+  cutButton.textContent = viewer.cuttingPart ? "取消切割" : "切割";
+  keyButton.disabled = busy || !cut;
+  keyButton.classList.toggle("active", !keyPanel.hidden);
+  keyButton.setAttribute("aria-expanded", String(!keyPanel.hidden));
+  $("dovetail-hint").hidden = !keyPanel.hidden || !$("cut-guide").hidden;
+  $<HTMLButtonElement>("key-close").disabled = dovetailBusy;
+  $<HTMLFieldSetElement>("key-fields").disabled = dovetailBusy;
+  let validKey = false;
+  if (!keyPanel.hidden && cut) {
+    try { keySpec(cut, keyParams()); validKey = true; } catch { /* Keep invalid input disabled. */ }
+  }
+  $<HTMLButtonElement>("key-apply").disabled = busy || !validKey;
+  explodeSlider.disabled = dovetailBusy || !keyPanel.hidden || Boolean(viewer.cuttingPart);
+}
+
+function keyParams(): KeyParams {
+  const value = (name: string) => $<HTMLInputElement>(`key-${name}`).valueAsNumber;
+  return { scale: value("scale"), height: value("height"), taper: value("taper"), gap: value("gap") / 100,
+    x: value("x"), y: value("y"), flip: $<HTMLInputElement>("key-flip").checked };
+}
+
+function updateKeyPreview(): void {
+  const cut = selectedCut();
+  if (keyPanel.hidden || !cut || dovetailBusy) return;
+  try {
+    const spec = keySpec(cut, keyParams());
+    viewer.showKeyPreview(keyVertices(spec), KEY_TRIANGLES);
+    $("key-note").textContent = "应用后保存为项目新版本。";
+    $("key-note").classList.remove("error");
+    $<HTMLButtonElement>("key-apply").disabled = false;
+  } catch (error) {
+    viewer.showKeyPreview(null);
+    $("key-note").textContent = error instanceof Error ? error.message : String(error);
+    $("key-note").classList.add("error");
+    $<HTMLButtonElement>("key-apply").disabled = true;
+  }
+}
+
+async function runDovetail(edit: Edit): Promise<void> {
+  if (!snapshot || dovetailBusy || snapshot.status === "running") return;
+  const base = snapshot, names = [...viewer.selection];
+  const meshes = viewer.selectedGeometry();
+  if (edit.type === "cut" ? names.length !== 1 : !selectedCut()) return;
+  const pair = selectedCut();
+  dovetailBusy = true;
+  viewer.endCut(); viewer.showKeyPreview(null); viewer.interactionLocked = true;
+  for (const id of ["action-bar", "labels-bar", "part-card", "mask-view-panel"]) $(id).inert = true;
+  $("cut-guide").hidden = false;
+  $("cut-cancel").hidden = true;
+  $("cut-guide-text").textContent = edit.type === "cut" ? "正在检查网格、封闭开口并切割…" : "正在生成凸榫与凹槽…";
+  updateDovetailButtons();
+  let failureMessage = "";
+  try {
+    const result = await editGeometry(meshes, pair ? [pair] : [], edit);
+    $("cut-guide-text").textContent = "正在保存新版本…";
+    const saved = await saveDovetail(base, names, result.meshes, result.cuts);
+    closeKeyPanel();
+    if (projectId === base.id) {
+      await renderState(saved);
+      viewer.setSelection(result.meshes.map(mesh => mesh.name));
+    }
+    const repairNote = result.repairedHoles ? `已自动封闭 ${result.repairedHoles} 处开口。` : "";
+    toast(repairNote + (edit.type === "cut" ? "已切成两块，可点击「增加 Key」设置燕尾榫" : "燕尾榫已保存，可拖动分离滑块查看"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    failureMessage = message;
+    toast(message);
+  } finally {
+    dovetailBusy = false; viewer.interactionLocked = false;
+    for (const id of ["action-bar", "labels-bar", "part-card", "mask-view-panel"]) $(id).inert = false;
+    $("cut-guide").hidden = true; $("cut-cancel").hidden = false;
+    renderPartCard();
+    if (!keyPanel.hidden) updateKeyPreview();
+    if (!keyPanel.hidden && failureMessage) {
+      $("key-note").textContent = failureMessage; $("key-note").classList.add("error");
+    }
+  }
+}
+
+viewer.onCutPlane = (normal, origin, tangent) => void runDovetail({ type: "cut", normal, origin, tangent });
+viewer.onCutError = toast;
+cutButton.addEventListener("click", () => {
+  if (viewer.cuttingPart) { cancelCut(); return; }
+  const name = [...viewer.selection][0];
+  if (!name || dovetailBusy) return;
+  closeKeyPanel();
+  for (const pop of document.querySelectorAll<HTMLElement>(".pop")) pop.hidden = true;
+  viewer.beginCut(name);
+  $("cut-guide-text").textContent = "在模型上拖线切割 · 右键调整视角 · Esc 取消";
+  $("cut-guide").hidden = false;
+  explodeSlider.value = "0"; explodeVal.textContent = "0%";
+  updateDovetailButtons();
+});
+$("cut-cancel").addEventListener("click", cancelCut);
+keyButton.addEventListener("click", () => {
+  if (!selectedCut() || dovetailBusy) return;
+  if (!keyPanel.hidden) {
+    closeKeyPanel();
+    renderPartCard();
+    return;
+  }
+  cancelCut();
+  for (const pop of document.querySelectorAll<HTMLElement>(".pop")) pop.hidden = true;
+  viewer.setExplode(0); explodeSlider.value = "0"; explodeVal.textContent = "0%";
+  keyPanel.hidden = false;
+  updateDovetailButtons(); updateKeyPreview();
+});
+$("key-close").addEventListener("click", () => {
+  closeKeyPanel();
+  renderPartCard();
+  keyButton.focus();
+});
+$("key-fields").addEventListener("input", updateKeyPreview);
+$("key-apply").addEventListener("click", () => void runDovetail({ type: "key", params: keyParams() }));
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !dovetailBusy) { cancelCut(); closeKeyPanel(); renderPartCard(); }
+});
 
 type WorkbenchPhase = "create" | "forging" | "explore" | "finish";
 
@@ -206,7 +367,8 @@ function currentParts(snap: ProjectSnapshot): PartInfo[] {
   if (!round.part_merges?.length) return parts;
 
   const grouped = new Set(round.part_merges.flatMap((group) => group.part_names));
-  const visible = parts.filter((part) => !grouped.has(part.name));
+  const groupNames = new Set(round.part_merges.map(group => group.name));
+  const visible = parts.filter((part) => !grouped.has(part.name) && !groupNames.has(part.name));
   const viewerParts = new Map(viewer.parts.map(({ name, mesh }) => [name, mesh.geometry]));
   for (const { name, color } of round.part_merges) {
     const geometry = viewerParts.get(name);
@@ -226,6 +388,8 @@ function canvasPartLabels(round: SegmentRound): Map<string, string> {
     .filter(Boolean);
   const labelByNodeName = new Map(labels.map((label) => [label.replace(/\s+/g, "_"), label]));
   const originalLabel = (name: string): string => {
+    const cutName = /^(.*)__cut_\d+_([AB])$/.exec(name);
+    if (cutName) return `${originalLabel(cutName[1])} · ${cutName[2]}`;
     const numbered = /^tripo_part_(\d+)$/.exec(name);
     return aliases.get(name) ?? labelByNodeName.get(name) ?? (numbered ? `部件 ${Number(numbered[1]) + 1}` : name);
   };
@@ -249,6 +413,27 @@ function canvasPartLabels(round: SegmentRound): Map<string, string> {
 
 function renderLabels(snap: ProjectSnapshot): void {
   const round = activeRound(snap);
+  const showMask = Boolean(round?.mask_image);
+  $("mask-view-panel").hidden = !showMask;
+  $("app").classList.toggle("has-mask-view", showMask);
+  const grouped = new Set(round?.part_merges?.flatMap((group) => group.part_names));
+  const maskParts = (round?.parts ?? []).filter((part) => !grouped.has(part.name));
+  const revision = round?.revisions.find(rev => rev.name === snap.active_revision);
+  for (const [name, source] of Object.entries(revision?.dovetail_sources ?? {})) {
+    if (maskParts.some(part => part.name === name)) continue;
+    const color = round?.parts.find(part => part.name === source)?.color
+      ?? round?.part_merges?.find(group => group.name === source)?.color ?? null;
+    maskParts.push({ name, color, vertices: 0, faces: 0 });
+  }
+  for (const group of round?.part_merges ?? []) {
+    const sourceColor = group.part_names.map((name) => round?.parts.find((part) => part.name === name)?.color).find(Boolean);
+    maskParts.push({ name: group.name, color: group.color ?? sourceColor ?? null, vertices: 0, faces: 0 });
+  }
+  const availableNames = new Set(viewer.parts.map((part) => part.name));
+  const selectableParts = maskParts.filter((part) => availableNames.has(part.name));
+  const maskKey = JSON.stringify([snap.id, round?.name, round?.mask_image, selectableParts]);
+  void maskViewer.load(showMask ? maskUrl(snap.id) : null, maskKey, selectableParts);
+  maskViewer.setSelection(viewer.selection);
   if (!round) {
     labelsBar.hidden = true;
     return;
@@ -299,6 +484,7 @@ function updateChipSelection(chip: HTMLButtonElement, names: string[]): void {
 }
 
 function renderPartCard(): void {
+  updateDovetailButtons();
   const count = viewer.selection.size;
   if (!snapshot || !count) {
     partCard.hidden = true;
@@ -324,21 +510,26 @@ function renderPartCard(): void {
   // Tripo 允许直接对 mesh/segment 结果指定部件补全，无需先整体补全。
   retryBtn.hidden = count !== 1 || !snapshot.active_round;
   retryBtn.disabled = snapshot.status === "running" || parts.length !== count;
+  const edited = activeRound(snapshot)?.revisions.find(rev => rev.name === snapshot?.active_revision)?.dovetail_sources ?? {};
+  if ([...viewer.selection].some(name => name in edited)) {
+    retryBtn.disabled = true;
+    retryBtn.title = "切割后的部件不属于原 Tripo 补全任务，请使用切割面板继续编辑";
+  } else retryBtn.title = "";
   retryBtn.textContent = snapshot.active_revision
     ? "重补此部件"
     : "补全此部件";
   mergeBtn.hidden = count < 2;
-  superBtn.hidden = count !== 1;
-  superViewSource.hidden = count !== 1;
-  superViewSource.disabled = superSubmitting || snapshot.status === "running";
-  superBtn.disabled = superSubmitting || snapshot.status === "running" || parts.length !== count || (superViewSource.value === "ai" && !activeRound(snapshot)?.mask_image);
+  superBtn.hidden = true;
+  superBtn.disabled = superSubmitting || snapshot.status === "running" || parts.length !== count || !activeRound(snapshot)?.mask_image;
   mergeBtn.disabled = merging || snapshot.status === "running" || parts.length !== count;
   isolateBtn.textContent = viewer.isIsolated ? "退出隔离" : "隔离查看";
 }
 
 viewer.onSelect = () => {
+  maskViewer.setSelection(viewer.selection);
   for (const [chip, names] of chipParts) updateChipSelection(chip, names);
   renderPartCard();
+  updateKeyPreview();
   if (!exportPop.hidden) syncExportNote();
 };
 
@@ -420,7 +611,6 @@ function renderProgress(snap: ProjectSnapshot): void {
 }
 
 async function renderState(snap: ProjectSnapshot): Promise<void> {
-  const previousSnapshot = snapshot;
   snapshot = snap;
   uploadCard.hidden = true;
   const phase = derivePhase(snap);
@@ -428,14 +618,6 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   renderProgress(snap);
   renderMaskChat(snap);
   renderSuperResults(snap);
-  const previousResults = previousSnapshot?.super_completions?.length ?? 0;
-  if (previousSnapshot?.id === snap.id && snap.status === "success" && (snap.super_completions?.length ?? 0) > previousResults) {
-    const latest = snap.super_completions?.[snap.super_completions.length - 1];
-    if (latest) {
-      superResults.value = latest.id;
-      void showSuperResult();
-    }
-  }
 
   const completed = Boolean(snap.active_revision);
   // 分割完成即可导出，未补全的部件切口仍敞开。
@@ -446,6 +628,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   if (!snap.active_round) {
     uploadCard.hidden = snap.status !== "failed" && snap.status !== "cancelled";
     actionBar.hidden = true;
+    updateDovetailButtons();
     renderLabels(snap);
     if (snap.generation && snap.status === "success") {
       const key = `${snap.id}:base`;
@@ -478,7 +661,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   const activeModelKey = `${snap.id}:${modelKey}`;
   const key = `${activeModelKey}:${JSON.stringify(round?.part_merges ?? [])}`;
   if (key !== loadedKey && projectId) {
-    const preserveView = activeModelKey === mergesKey || (revision?.completion_mode === "super" && mergesKey?.startsWith(`${snap.id}:`) === true);
+    const preserveView = activeModelKey === mergesKey || (["super", "dovetail"].includes(revision?.completion_mode ?? "") && mergesKey?.startsWith(`${snap.id}:`) === true);
     // A placed result is previewed assembled; do not retain exploded offsets on apply.
     if (revision?.completion_mode === "super" && activeModelKey !== mergesKey) {
       viewer.setExplode(0);
@@ -512,6 +695,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
 
   renderLabels(snap);
   const busy = snap.status === "running";
+  updateDovetailButtons();
   actionBar.hidden = false;
   completeBtn.hidden = completed;
   completeBtn.disabled = busy;
@@ -564,6 +748,9 @@ function syncUploadMode(): void {
   granularityRow.hidden = guided;
   granularity.disabled = guided;
   maskModeHint.hidden = !guided;
+  $("creation-flow-hint").textContent = guided
+    ? "根据原图建模，再按你提供的分割图拆分部件。"
+    : "先用 OpenAI 从原图生成 Mask，再交给 Tripo 拆分模型。";
   maskFileClear.hidden = !guided;
   startBtn.textContent = guided ? "按分割图开始创造" : "开始创造";
 }
@@ -677,6 +864,10 @@ startBtn.addEventListener("click", () => void perform(async () => {
     openSettings();
     return;
   }
+  if (!maskFile && !hasOpenAI) {
+    void openOpenAISettings();
+    return;
+  }
   startBtn.disabled = true;
   const id = await createProject(sourceFile, {
     hint: hintInput.value.trim() || undefined,
@@ -711,8 +902,6 @@ retryBtn.addEventListener("click", () => void perform(async () => {
 const superOverlay = $("super-overlay");
 const superResults = $<HTMLSelectElement>("super-results");
 const superShowOthers = $<HTMLButtonElement>("super-show-others");
-const superViewSource = $<HTMLSelectElement>("super-view-source");
-superViewSource.addEventListener("change", renderPartCard);
 let superViewer: Viewer | null = null;
 let superResultsKey = "";
 let superPlacementKey = "";
@@ -773,13 +962,20 @@ async function showSuperResult(preserveView = false): Promise<void> {
   const canPlace = result?.round_name === snapshot?.active_round;
   superPlacementFields.disabled = !canPlace;
   superShowOthers.disabled = !canPlace;
-  $("super-input-caption").textContent = result?.view_source === "direct"
-    ? "直接使用截取的 Mask 建模"
-    : result?.view_source
-      ? `${result.view_source === "original" ? "原图＋提示词" : result.view_source === "ai" ? "AI 推测" : "模型渲染"} · 左上正面 / 右上左侧 / 左下背面 / 右下右侧`
-    : "本次建模输入（单视图）";
+  $("super-input-caption").textContent = result?.view_source === "original"
+    ? "实际建模输入：按 Mask 抠图后居中加白边；位置请看下方原图坐标对照"
+    : "历史结果的建模输入";
+  $("super-input-alignment").hidden = result?.view_source !== "original";
+  if (result?.view_source === "original") {
+    $<HTMLImageElement>("super-input-alignment-image").src = superArtifactUrl(projectId, result.id, "input-alignment");
+    $<HTMLAnchorElement>("super-input-original-download").href = superArtifactUrl(projectId, result.id, "input-original");
+    $<HTMLAnchorElement>("super-input-transform-download").href = superArtifactUrl(projectId, result.id, "input-transform");
+    $<HTMLAnchorElement>("super-alignment-download").href = superArtifactUrl(projectId, result.id, "alignment-report");
+    $("super-alignment-download").hidden = !canPlace;
+  }
   $<HTMLAnchorElement>("super-image-download").href = image;
-  $<HTMLAnchorElement>("super-model-download").href = superArtifactUrl(projectId, superResults.value, "model");
+  $<HTMLAnchorElement>("super-raw-model-download").href = superArtifactUrl(projectId, superResults.value, "model");
+  $("super-model-download").hidden = !canPlace;
   $("super-error").hidden = true;
   const revision = snapshot ? activeRound(snapshot)?.revisions.find(rev => rev.name === snapshot?.active_revision) : null;
   const placementKey = `${projectId}:${superResults.value}:${snapshot?.active_revision}`;
@@ -792,6 +988,7 @@ async function showSuperResult(preserveView = false): Promise<void> {
   superViewer ??= new Viewer($("super-viewport"));
   try {
     const placement = readSuperPlacement();
+    $<HTMLAnchorElement>("super-model-download").href = superArtifactUrl(projectId, superResults.value, "placed", placement);
     const artifact = canPlace ? (superShowOthers.getAttribute("aria-pressed") === "true" ? "scene" : "placed") : "model";
     // Both visibility modes share the assembled scene's camera framing.
     const viewKey = `${placementKey}:${canPlace ? "scene" : "model"}`;
@@ -806,7 +1003,9 @@ async function showSuperResult(preserveView = false): Promise<void> {
     if (requestId !== superPreviewRequest) return;
     superLoadedViewKey = viewKey;
     superPreviewReady = true;
-    const applied = revision?.super_result_id === superResults.value && JSON.stringify(revision.alignment?.placement) === JSON.stringify(placement);
+    const applied = revision?.super_result_id === superResults.value
+      && JSON.stringify(revision.alignment?.placement) === JSON.stringify(placement)
+      && (result?.view_source !== "original" || revision.alignment?.automatic?.version === 1);
     $<HTMLButtonElement>("super-apply").disabled = !canPlace || applied || snapshot?.status === "running";
     $("super-apply").textContent = !canPlace ? "请切换到对应分割轮次" : applied ? "已应用到场景" : "应用到场景";
   } catch (error) {
@@ -837,7 +1036,7 @@ $("super-placement-reset").addEventListener("click", () => {
 
 function renderSuperResults(snap: ProjectSnapshot): void {
   const results = snap.super_completions ?? [];
-  superHistory.hidden = !results.length;
+  superHistory.hidden = true;
   const key = `${snap.id}:${results.map(item => item.id).join(",")}`;
   if (key === superResultsKey) return;
   superResultsKey = key;
@@ -850,9 +1049,7 @@ superBtn.addEventListener("click", () => void perform(async () => {
   superSubmitting = true;
   renderPartCard();
   try {
-    const source = superViewSource.value;
-    if (source !== "ai" && source !== "model" && source !== "direct") throw new Error("无效的建模来源");
-    await superComplete(snapshot, [...viewer.selection], source);
+    await superComplete(snapshot, [...viewer.selection]);
     if (projectId) receiveSnapshot(await getProject(projectId));
   } finally {
     superSubmitting = false;
@@ -1134,7 +1331,7 @@ let maskChatKey = "";
 
 maskChatBtn.addEventListener("click", () => {
   if (!hasOpenAI) {
-    toast("对话调 Mask 需要先在 .env 配置 OPENAI_API_KEY");
+    void openOpenAISettings();
     return;
   }
   refinePop.hidden = true;
@@ -1359,6 +1556,10 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!guideOverlay.hidden) {
     setGuideOpen(false);
+  } else if (!openAISettingsOverlay.hidden) {
+    closeOpenAISettings();
+  } else if (!settingsOverlay.hidden) {
+    settingsOverlay.hidden = true;
   } else if (!agentPop.hidden) {
     toggleActionPop(agentPop);
     agentBtn.focus();
@@ -1369,7 +1570,17 @@ document.addEventListener("keydown", (e) => {
 
 const settingsOverlay = $("settings-overlay");
 document.body.append(settingsOverlay);
+const openAISettingsOverlay = $("openai-settings-overlay");
+document.body.append(openAISettingsOverlay);
 const keyBadge = $<HTMLButtonElement>("key-badge");
+const openAIBadge = $<HTMLButtonElement>("openai-badge");
+const openAIKeyInput = $<HTMLInputElement>("openai-key-input");
+const openAIBaseInput = $<HTMLInputElement>("openai-base-url-input");
+const openAIModelInput = $<HTMLInputElement>("openai-model-input");
+const openAIImageModelInput = $<HTMLInputElement>("openai-image-model-input");
+const openAIStatus = $("openai-settings-status");
+const openAISave = $<HTMLButtonElement>("openai-settings-save");
+const openAIClear = $<HTMLButtonElement>("openai-key-clear");
 const settingsStatus = $("settings-status");
 const proxyInput = $<HTMLInputElement>("proxy-input");
 const regionInput = $<HTMLSelectElement>("tripo-region");
@@ -1397,7 +1608,7 @@ async function refreshSettings(): Promise<void> {
     hasKey = settings.has_key || settings.mock;
     hasOpenAI = settings.openai_ready || settings.mock;
     maskChatBtn.title = hasOpenAI
-      ? "OpenAI 对话理解 + Tripo banana_pro 生成 Mask"
+      ? "OpenAI 根据上传原图理解部件并生成 Mask"
       : "需在 .env 配置 OPENAI_API_KEY";
     keyBadge.textContent = settings.mock
       ? "本地演示模式"
@@ -1405,6 +1616,12 @@ async function refreshSettings(): Promise<void> {
         ? (activeTripoRegion === "intl" ? "Tripo 国际站" : activeTripoRegion === "cn" ? "Tripo 国内站" : "Tripo 已连接")
         : "设置 API Key";
     keyBadge.classList.toggle("ok", hasKey);
+    openAIBadge.textContent = settings.mock ? "OpenAI 演示模式" : settings.openai_has_key ? "OpenAI 已配置" : "OpenAI 未配置";
+    openAIBadge.classList.toggle("ok", hasOpenAI);
+    $("openai-key-hint").textContent = settings.openai_has_key
+      ? `本机已保存 ${settings.openai_key_masked ?? "密钥"}；留空可保留原密钥。`
+      : "尚未保存 API Key。";
+    openAIClear.disabled = !settings.openai_has_key;
     proxyInput.value = settings.proxy ?? "";
     proxyInput.placeholder = settings.proxy_effective
       ? `当前生效：${settings.proxy_effective}`
@@ -1412,6 +1629,8 @@ async function refreshSettings(): Promise<void> {
   } catch {
     keyBadge.textContent = "后端未连接";
     keyBadge.classList.remove("ok");
+    openAIBadge.textContent = "OpenAI 状态未知";
+    openAIBadge.classList.remove("ok");
     hasKey = false;
     hasOpenAI = false;
   }
@@ -1425,6 +1644,76 @@ function openSettings(): void {
 }
 
 keyBadge.addEventListener("click", openSettings);
+async function openOpenAISettings(): Promise<void> {
+  settingsOverlay.hidden = true;
+  openAISettingsOverlay.hidden = false;
+  openAIStatus.textContent = "";
+  openAIKeyInput.value = "";
+  try {
+    const settings = await getSettings();
+    openAIBaseInput.value = settings.openai_base_url ?? "https://api.openai.com/v1";
+    openAIModelInput.value = settings.openai_model ?? "gpt-5.5";
+    openAIImageModelInput.value = settings.openai_image_model ?? "gpt-image-2.5-sunburst";
+    $("openai-key-hint").textContent = settings.openai_has_key
+      ? `本机已保存 ${settings.openai_key_masked ?? "密钥"}；留空可保留原密钥。`
+      : "尚未保存 API Key。";
+    openAIClear.disabled = !settings.openai_has_key;
+  } catch (error) {
+    openAIStatus.textContent = error instanceof Error ? error.message : String(error);
+  }
+  openAIKeyInput.focus();
+}
+
+function closeOpenAISettings(): void {
+  openAIKeyInput.value = "";
+  openAISettingsOverlay.hidden = true;
+}
+
+openAIBadge.addEventListener("click", () => void openOpenAISettings());
+$("openai-settings-close").addEventListener("click", closeOpenAISettings);
+openAISettingsOverlay.addEventListener("click", (event) => {
+  if (event.target === openAISettingsOverlay) closeOpenAISettings();
+});
+openAISave.addEventListener("click", () => void (async () => {
+  openAISave.disabled = true;
+  openAIStatus.textContent = "正在验证并保存…";
+  try {
+    const settings = await saveOpenAISettings({
+      api_key: openAIKeyInput.value.trim(),
+      base_url: openAIBaseInput.value.trim(),
+      model: openAIModelInput.value.trim(),
+      image_model: openAIImageModelInput.value.trim(),
+    });
+    openAIKeyInput.value = "";
+    openAIStatus.textContent = settings.openai_has_key ? "OpenAI 密钥已验证，配置已保存。" : "模型配置已保存；仍需填写 API Key。";
+    await refreshSettings();
+  } catch (error) {
+    openAIStatus.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    openAISave.disabled = false;
+  }
+})());
+openAIClear.addEventListener("click", () => void (async () => {
+  openAIClear.disabled = true;
+  openAIStatus.textContent = "正在清除密钥…";
+  let cleared = false;
+  try {
+    await saveOpenAISettings({
+      api_key: "", clear_key: true,
+      base_url: openAIBaseInput.value.trim(),
+      model: openAIModelInput.value.trim(),
+      image_model: openAIImageModelInput.value.trim(),
+    });
+    openAIKeyInput.value = "";
+    openAIStatus.textContent = "OpenAI 密钥已清除。";
+    cleared = true;
+    await refreshSettings();
+  } catch (error) {
+    openAIStatus.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    openAIClear.disabled = cleared;
+  }
+})());
 $("settings-close").addEventListener("click", () => {
   keyInput.value = "";
   settingsOverlay.hidden = true;
@@ -1543,6 +1832,7 @@ new WorkflowCanvas(workflowRoot, initialProject, {
   preview: previewWorkflowNode,
   showProject: showWorkbench,
   openSettings,
+  openOpenAISettings: () => void openOpenAISettings(),
   async agent(project, message, showView) {
     const round = activeRound(project);
     if (!round) throw new Error("项目没有可用模型");
