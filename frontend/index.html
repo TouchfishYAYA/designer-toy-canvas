@@ -61,10 +61,7 @@
           <img id="drop-preview" alt="" hidden />
         </label>
         <input id="file-input" type="file" accept=".png,.jpg,.jpeg,.webp" hidden />
-        <div id="quick-choices" role="radiogroup" aria-label="模型质量">
-          <button type="button" data-quality="low"><b>快速低模</b><small>适合游戏与 Web</small></button>
-          <button type="button" data-quality="high" class="active"><b>精细高模</b><small>适合展示与制作</small></button>
-        </div>
+        <p class="hint">使用 Tripo P2 生成模型</p>
         <button id="start-btn" class="primary big" disabled>开始创造</button>
         <p id="creation-flow-hint" class="hint">先用 OpenAI 从原图生成 Mask，再交给 Tripo 拆分模型。</p>
         <div class="upload-secondary">
@@ -86,9 +83,9 @@
               分割图会决定部件边界，粒度不再参与。
             </p>
             <label class="row"><span>面数上限</span>
-              <input id="face-limit" type="number" min="1000" max="1500000" step="1000" value="100000" />
+              <input id="face-limit" type="number" min="50" max="20000" step="50" value="10000" />
             </label>
-            <p id="face-limit-hint" class="hint">H 系列：1,000–1,500,000。</p>
+            <p class="hint">P2 面数上限：50–20,000。</p>
             <label class="row check">
               <input id="initial-texture" type="checkbox" />
               <span>分割完成后生成贴图</span>
@@ -120,10 +117,10 @@
 
       <!-- 底部操作条 -->
       <div id="action-bar" hidden>
+        <button id="repair-next-btn" class="primary big">下一步：保形修复</button>
         <button id="complete-btn" class="primary big" hidden>补全模型</button>
         <button id="finish-btn" class="primary big" hidden>导出你的模型</button>
         <div id="view-tools" hidden>
-          <button id="assemble-view" class="ghost" type="button">装配视图</button>
           <label class="slider-wrap">分离
             <input id="explode" type="range" min="0" max="100" value="0" />
             <span id="explode-val">0%</span>
@@ -157,7 +154,6 @@
           <button id="wire-btn" class="ghost">网格线</button>
           <button id="grid-btn" class="ghost">辅助网格</button>
           <button id="lighting-btn" class="ghost active">环境光</button>
-          <button id="recolor-btn" class="ghost" hidden>随机换色</button>
           <button id="smart-uv-btn" class="ghost" hidden title="对照 uv_test：POST /mesh/uv 重展 UV">智能 UV</button>
           <button id="uv-preview-btn" class="ghost" hidden>查看 UV 布局</button>
           <button id="texture-btn" class="ghost" hidden>生成贴图</button>
@@ -192,8 +188,6 @@
           <div class="part-actions">
             <button id="merge-btn" class="primary small" hidden>合并部件</button>
             <button id="isolate-btn" class="ghost small">隔离查看</button>
-            <button id="retry-btn" class="ghost small" hidden>重补此部件</button>
-            <button id="super-complete-btn" class="primary small" title="按 Mask 从原图提取所选部件，交给 Tripo 生成模型（消耗建模积分）" hidden>超级补全</button>
           </div>
         </aside>
 
@@ -324,64 +318,6 @@
       </div>
 
       <!-- mask 放大 -->
-      <div id="super-overlay" hidden>
-        <div class="super-card">
-          <div class="row">
-            <b>超级补全 · 独立模型</b>
-            <select id="super-results" aria-label="超级补全结果"></select>
-            <button id="super-close" class="ghost small">关闭</button>
-          </div>
-          <p class="hint">根据原场景部件估计缩放、旋转和位置，默认显示其他部件供对齐检查；可继续微调，应用时保留预览中的调整。</p>
-          <div class="super-content">
-            <div><img id="super-image" alt="用于建模的部件原图" /><p id="super-input-caption" class="hint">本次建模输入</p>
-              <details id="super-comparison" hidden>
-                <summary>查看轮廓叠加（估计视角）</summary>
-                <img id="super-comparison-image" alt="红色为原 Mask 独有区域，蓝色为模型投影独有区域，绿色为重合区域" style="width:100%" />
-                <p id="super-comparison-info" class="hint"></p>
-                <p class="hint">红：仅原 Mask；蓝：仅模型投影；绿：重合。估计正交视角，不是原相机；二维重合不代表三维形状或场景位置正确。</p>
-                <a id="super-comparison-source" download>下载原画布叠加图</a>
-                <a id="super-comparison-report" download>下载对比参数</a>
-              </details>
-              <p id="super-comparison-error" class="hint" hidden></p>
-              <a id="super-crop-download" download hidden>下载裁剪信息</a>
-            </div>
-            <div class="super-preview">
-              <div id="super-viewport"></div>
-              <div class="super-preview-controls">
-                <button id="super-show-others" class="ghost small" type="button" aria-pressed="true">隐藏其他部件</button>
-                <fieldset id="super-placement">
-                  <legend>对齐微调</legend>
-                  <span class="hint">位置（部件尺寸 %）</span>
-                  <div class="super-placement-row">
-                    <label>X<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="X 位置百分比" /><output>0%</output></label>
-                    <label>Y<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="Y 位置百分比" /><output>0%</output></label>
-                    <label>Z<input data-placement="offset" type="range" min="-100" max="100" value="0" step="1" aria-label="Z 位置百分比" /><output>0%</output></label>
-                  </div>
-                  <span class="hint">旋转（度）</span>
-                  <div class="super-placement-row">
-                    <label>X<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="X 旋转角度" /><output>0°</output></label>
-                    <label>Y<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="Y 旋转角度" /><output>0°</output></label>
-                    <label>Z<input data-placement="rotation" type="range" min="-180" max="180" value="0" step="5" aria-label="Z 旋转角度" /><output>0°</output></label>
-                  </div>
-                  <label>大小（%）<input id="super-scale" type="range" min="25" max="300" value="100" step="1" /><output id="super-scale-value">100%</output></label>
-                  <button id="super-placement-reset" class="ghost small" type="button">重置微调</button>
-                </fieldset>
-              </div>
-            </div>
-          </div>
-          <details id="super-input-alignment" hidden>
-            <summary>核对原图、MASK 与裁剪位置</summary>
-            <p class="hint">从左到右：原图、MASK 叠加、建模输入还原到原图、实际裁剪输入。前三张共用原图坐标；裁剪输入单独居中，不代表场景中的位置或尺寸。</p>
-            <img id="super-input-alignment-image" alt="原图、MASK、裁剪回填和建模输入对照" style="width:100%" />
-            <a id="super-input-original-download" download>下载原图坐标下的部件图</a>
-            <a id="super-input-transform-download" download>下载二维裁剪变换</a>
-            <a id="super-alignment-download" download>下载三维对齐估计</a>
-            <p class="hint">三维位置、旋转和大小由原场景的主要部件表面拟合估计。独立生成的模型形状可能不同，请结合其他部件检查，必要时微调。</p>
-          </details>
-          <p id="super-error" class="error" hidden></p>
-          <div class="row buttons"><button id="super-apply" class="primary small">应用到场景</button><a id="super-image-download" class="ghost btn-link" download>下载建模输入 PNG</a><a id="super-model-download" class="primary btn-link" download>下载对齐模型 GLB</a><a id="super-raw-model-download" class="ghost btn-link" download>下载 Tripo 原始 GLB</a></div>
-        </div>
-      </div>
       <div id="mask-overlay" hidden>
         <img id="mask-full" alt="分割 mask" />
         <div class="row buttons">
@@ -408,7 +344,7 @@
               <li>
                 <b>上传图片，拆分模型</b>
                 <p>
-                  上传参考原图，选高模／低模与面数上限。已有彩色分割图时可一并上传，
+                  上传参考原图，使用固定 P2 模型，可设置面数上限。已有彩色分割图时可一并上传，
                   系统会按图执行 v2 网格分割；没有则运行智能分割。
                   等几分钟出模型并自动拆成部件，拖「分离」滑杆把部件推开，点任意部件单独查看。
                 </p>
@@ -422,10 +358,10 @@
                 </p>
               </li>
               <li>
-                <b>补全模型</b>
+                <b>保形修复</b>
                 <p>
-                  点「补全模型」把部件切口补成闭合实体，同时给每个部件上顶点色。
-                  个别部件不满意，点开它用「重补此部件」单独重来。
+                  确认分件后，点「下一步：保形修复」生成修复候选。
+                  可对比修复前后的外形和装配效果，检查通过后再应用。
                 </p>
               </li>
               <li>

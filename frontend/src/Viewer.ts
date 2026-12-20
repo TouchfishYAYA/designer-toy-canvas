@@ -323,7 +323,7 @@ export class Viewer {
     this.renderer.setAnimationLoop(() => this.tick());
   }
 
-  /** preserveView=true 时保留相机位置与当前分离程度（用于随机换色后重载）。 */
+  /** preserveView=true 时保留相机位置与当前分离程度。 */
   async load(url: string, preserveView = false): Promise<ViewerPart[]> {
     this.endMarquee();
     this.endCut();

@@ -5,7 +5,7 @@
 
 保留的智能分割流程（POST /mesh/smartsegment）：
 - 高模/低模都先 POST /generation/image-to-model 显式建模，因此两者都能控制面数；
-- 高模使用 H 系列 v3.1-20260211，低模使用 P 系列 P1-20260311；
+- 历史高模使用 H 系列 v3.1-20260211，工作台新建固定使用 P2-20260801；
 - 将基模 GLB 上传后以 seg_type=model 执行智能分割；
 - 重新分割 seg_type=model：对基模 GLB 重分割（新 hint / granularity），基模不重建；
 - 补全用轮次 output.seg_task_id 作为 mesh/complete 的 input。
@@ -36,7 +36,7 @@ CancelCheck = Callable[[], bool]
 GRANULARITIES = ("coarse", "medium", "fine")
 MODEL_QUALITIES = ("high", "low")
 HIGH_POLY_MODEL = "v3.1-20260211"
-LOW_POLY_MODEL = "P1-20260311"  # P 系列：低面数、干净拓扑
+LOW_POLY_MODEL = "P2-20260801"  # 工作台固定使用 P2
 LOW_FACE_LIMIT_MIN = 50
 LOW_FACE_LIMIT_MAX = 20_000
 HIGH_FACE_LIMIT_MIN = 1_000
@@ -821,14 +821,15 @@ def run_mask_segment_round(
     return result
 
 
-def _run_completion(
+def run_complete_all(
     segment_round: SegmentRoundResult,
-    part_names: list[str] | None,
-    options: PipelineOptions | None,
-    progress: ProgressFn,
-    cancel_check: CancelCheck | None,
-    client,
+    options: PipelineOptions | None = None,
+    progress: ProgressFn = lambda *a: None,
+    cancel_check: CancelCheck | None = None,
+    *,
+    client=None,
 ) -> PipelineResult:
+    """补全指定分割轮次的全部部件，随后写入部件顶点色。"""
     opts = options or PipelineOptions()
     workdir = Path(segment_round.workdir)
     manifest = _read_manifest(workdir)
@@ -840,11 +841,10 @@ def _run_completion(
     revision_dir.mkdir(parents=True, exist_ok=True)
     client = client or make_client()
 
-    label = "智能补全" if part_names is None else f"重补 {', '.join(part_names)}"
+    label = "智能补全"
     progress("complete", 0, label)
     cmp_id = client.mesh_complete(
         segment_round.seg_task_id,
-        part_names=part_names,
         completion_mode=opts.completion_mode,
     )
     cmp = client.wait(
@@ -860,23 +860,7 @@ def _run_completion(
     if output.get("rendered_image_url"):
         rendered = str(revision_dir / "rendered.png")
         client.download(output["rendered_image_url"], rendered)
-    completed_parts = mesh_ops.load_parts(completed_glb)
-
-    if part_names is None:
-        assembled_parts = completed_parts
-    else:
-        if not part_names:
-            raise ValueError("part_names 不能为空")
-        previous_revision = revisions[-1] if revisions else None
-        # API 允许直接对 mesh/segment 任务指定部件。没有整体补全修订时，
-        # 以分割结果作为底稿；已有修订时继续沿用上一版，保留其他部件的补全结果。
-        previous = Path(previous_revision["assembled_glb"]) if previous_revision else None
-        if previous is None or not previous.exists():
-            previous = Path(segment_round.segment_glb)
-        if not previous.exists():
-            raise ValueError(f"找不到部件组装基线: {previous}")
-        base_parts = mesh_ops.load_parts(previous)
-        assembled_parts = mesh_ops.replace_parts(base_parts, completed_parts, part_names)
+    assembled_parts = mesh_ops.load_parts(completed_glb)
 
     previous_seed = revisions[-1].get("palette_seed") if revisions else None
     mask_colors = {part["name"]: tuple(part["color"]) for part in segment_round.parts if part.get("color")}
@@ -901,7 +885,7 @@ def _run_completion(
     revision = {
         "name": revision_name,
         "task_id": cmp_id,
-        "part_names": part_names,
+        "part_names": None,
         "completion_mode": opts.completion_mode,
         "palette_seed": palette_seed,
         "completed_glb": str(completed_glb),
@@ -910,15 +894,6 @@ def _run_completion(
         "parts": [part.info() for part in assembled_parts],
         "credits": float(cmp.get("credits_consumed") or 0),
     }
-    if part_names is not None and previous_revision and previous_revision.get("local_assembly"):
-        revision["local_assembly"] = True
-        if "dovetail_cuts" in previous_revision:
-            revision["dovetail_cuts"] = [c for c in previous_revision["dovetail_cuts"] if not {c["a"], c["b"]}.intersection(part_names)]
-            revision["dovetail_sources"] = {k: v for k, v in previous_revision.get("dovetail_sources", {}).items() if k not in part_names}
-        revision["replacement_sources"] = {
-            name: members for name, members in previous_revision.get("replacement_sources", {}).items()
-            if name not in part_names
-        }
     revisions.append(revision)
     manifest["active_round"] = segment_round.round_name
     manifest["viewer_glb"] = str(viewer_glb)
@@ -931,38 +906,6 @@ def _run_completion(
     )
     progress("done", 100, "完成")
     return result
-
-
-def run_complete_all(
-    segment_round: SegmentRoundResult,
-    options: PipelineOptions | None = None,
-    progress: ProgressFn = lambda *a: None,
-    cancel_check: CancelCheck | None = None,
-    *,
-    client=None,
-) -> PipelineResult:
-    """补全指定分割轮次的全部部件，随后写入部件顶点色。"""
-    return _run_completion(
-        segment_round, None, options, progress, cancel_check, client
-    )
-
-
-def run_recomplete_part(
-    segment_round: SegmentRoundResult,
-    part_names: list[str],
-    options: PipelineOptions | None = None,
-    progress: ProgressFn = lambda *a: None,
-    cancel_check: CancelCheck | None = None,
-    *,
-    client=None,
-) -> PipelineResult:
-    """按部件名重补，并与上一版未选中的部件组装修订版（颜色沿用上一版 seed）。"""
-    names = list(dict.fromkeys(part_names))
-    if not names:
-        raise ValueError("part_names 至少需要一个部件名")
-    return _run_completion(
-        segment_round, names, options, progress, cancel_check, client
-    )
 
 
 def run_smart_uv(

@@ -1,7 +1,7 @@
 import { ShapeUtils, Vector2, Vector3 } from 'three';
 
 const edgeKey = (a, b) => a < b ? `${a},${b}` : `${b},${a}`;
-const failure = detail => new Error(`无法自动封闭此部件：${detail}。请先使用「补全此部件」后再切割；原模型未修改。`);
+const failure = detail => new Error(`无法自动封闭此部件：${detail}。请调整分件或修复网格后再切割；原模型未修改。`);
 
 function capBoundary(loop, points, edges) {
   const origin = points[loop[0]], areaNormal = new Vector3();

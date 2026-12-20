@@ -10,8 +10,6 @@ export interface PartInfo {
 export interface Revision {
   dovetail_cuts?: DovetailCut[];
   dovetail_sources?: Record<string, string>;
-  super_result_id?: string;
-  alignment?: { placement?: SuperPlacement; automatic?: { version?: number } };
   name: string;
   task_id: string;
   part_names: string[] | null;
@@ -83,13 +81,7 @@ export interface MaskChat {
   credits?: number;
 }
 
-export type SuperReference = { id: string; label: string; approved: boolean };
-
 export interface ProjectSnapshot {
-  super_reference?: SuperReference | null;
-  super_batch_results?: string[];
-  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: string;
-    comparison?: { iou: number }; comparison_error?: string; crop_json?: string | null }[];
   id: string;
   name: string;
   status: "running" | "success" | "failed" | "cancelled";
@@ -105,7 +97,48 @@ export interface ProjectSnapshot {
   rounds: SegmentRound[];
   active_round: string | null;
   active_revision: string | null;
+  active_repair?: string;
+  repair_runs?: RepairRun[];
   credits: number;
+}
+
+export interface RepairRun {
+  id: string;
+  binding: { round_name: string; revision_name: string | null; part_merges: NonNullable<SegmentRound["part_merges"]> };
+  status: string;
+  part_count: number;
+  part_labels: Record<string, string>;
+  error?: string;
+  applied_revision?: string;
+  manual_review?: {part_names: string[]; status: string; assembly_status: string};
+  report?: {
+    status: string; candidate: boolean; reference: boolean; reference_error?: string; reference_driven?: boolean;
+    parts: {name: string; status: string; issues: string[]; before?: {boundary_edges: number};
+      after?: {watertight: boolean}; surface_p95_ratio?: number; strategy?: string;
+      paired_surface?: boolean; self_intersections?: {proper_pairs: number; coplanar_pairs: number};
+      added_faces?: number; removed_faces?: number; surface_max_ratio?: number;
+      cavity?: {removed_volume_ratio: number}; plan?: {reason?: string} | null}[];
+    collisions: {a: string; b: string; volume: number}[];
+    unchecked_parts: string[]; path_status: string; limits: string;
+  };
+}
+
+export const repairArtifactUrl = (id: string, run: string, kind: string): string =>
+  `/api/projects/${id}/repairs/${run}/${kind}`;
+
+export function startRepair(snap: ProjectSnapshot, reference: boolean, referenceRunId?: string): Promise<ProjectSnapshot> {
+  return request(`/api/projects/${snap.id}/repairs`, {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({round_name: snap.active_round, revision_name: snap.active_revision,
+      part_merges: snap.rounds.find(r => r.name === snap.active_round)?.part_merges ?? [], generate_reference: reference,
+      reference_run_id: referenceRunId})});
+}
+export function repairAction(id: string, run: string, action: "resume" | "apply" | "restore"): Promise<ProjectSnapshot> {
+  return request(`/api/projects/${id}/repairs/${run}/${action}`, {method: "POST"});
+}
+
+export function adoptRepair(id: string, run: string, parts: string[]): Promise<ProjectSnapshot> {
+  return request(`/api/projects/${id}/repairs/${run}/adopt`, {method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({part_names: parts, accept_unchecked: true})});
 }
 
 export type TripoRegion = "cn" | "intl" | "custom";
@@ -178,7 +211,7 @@ export async function createProject(
   if (name) fd.append("name", name);
   if (options.hint) fd.append("hint", options.hint);
   fd.append("granularity", options.granularity);
-  fd.append("quality", options.quality ?? "high");
+  fd.append("quality", "low");
   fd.append("face_limit", String(options.faceLimit));
   fd.append("generate_texture", String(options.generateTexture ?? false));
   fd.append("generate_only", String(options.generateOnly ?? false));
@@ -201,41 +234,6 @@ export async function completeProject(projectId: string): Promise<void> {
   await request(`/api/projects/${projectId}/complete`, { method: "POST" });
 }
 
-export async function retryParts(projectId: string, partNames: string[]): Promise<void> {
-  await request(`/api/projects/${projectId}/retry`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ part_names: partNames }),
-  });
-}
-
-export async function superComplete(project: ProjectSnapshot, partNames: string[]): Promise<void> {
-  await request(`/api/projects/${project.id}/super-complete`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision }),
-  });
-}
-
-export const superReferenceUrl = (project: string, reference: string): string =>
-  `/api/projects/${project}/super-reference/${reference}`;
-
-export const approveSuperReference = (project: string, reference: string): Promise<{ ok: boolean }> =>
-  request(`${superReferenceUrl(project, reference)}/approve`, { method: "POST" });
-
-export interface SuperPlacement {
-  offset: [number, number, number];
-  rotation: [number, number, number];
-  scale: number;
-}
-
-export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop" | "input-alignment" | "input-original" | "input-transform" | "alignment-report", placement?: SuperPlacement): string =>
-  `/api/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
-
-export const applySuperResult = (projectId: string, resultId: string, placement: SuperPlacement): Promise<ProjectSnapshot> =>
-  request(`/api/projects/${projectId}/super-completions/${resultId}/apply`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(placement),
-  });
-
 export function mergeParts(
   project: ProjectSnapshot, partNames: string[],
 ): Promise<{ project: ProjectSnapshot; part_name: string }> {
@@ -246,18 +244,6 @@ export function mergeParts(
       part_names: partNames, round_name: project.active_round, revision_name: project.active_revision,
     }),
   });
-}
-
-export async function recolorProject(projectId: string, seed?: number): Promise<PartInfo[]> {
-  const result = await request<{ parts: PartInfo[]; seed: number }>(
-    `/api/projects/${projectId}/recolor`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ seed: seed ?? null }),
-    },
-  );
-  return result.parts;
 }
 
 export const getProject = (projectId: string, signal?: AbortSignal): Promise<ProjectSnapshot> =>

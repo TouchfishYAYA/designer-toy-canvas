@@ -141,7 +141,7 @@ generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
 generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
 ```
 
-### 2.5 部件补全
+### 2.5 整体补全
 
 `POST /v3/mesh/complete`
 
@@ -150,12 +150,6 @@ generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
   "input": "seg_task_id",
   "completion_mode": "quick_cap"
 }
-```
-
-重补单件时增加：
-
-```json
-{"part_names": ["part_name"]}
 ```
 
 补全会改变几何、切口和可能的 UV，因此旧贴图不视为有效。项目启用自动贴图时，补全成功后必须再次调用 `models/texture`。
@@ -216,11 +210,9 @@ generation task_id + mask file_token → mesh/segment(v2) → 分割 GLB
 - `GET /api/projects/{id}/mask-candidate/{index}`：读取/下载 Mask PNG
 - `POST /api/projects/{id}/segment-with-mask`：用当前 Mask 重分割
 - `POST /api/projects/{id}/complete`：全部 `quick_cap`
-- `POST /api/projects/{id}/retry`：指定部件 `quick_cap`
 - `POST /api/projects/{id}/smart-uv`：对照 uv_test 调用 `POST /mesh/uv`
 - `GET /api/projects/{id}/uv-preview`：智能 UV 布局预览
 - `POST /api/projects/{id}/texture`：生成贴图并将该设置记为后续自动贴图偏好
-- `POST /api/projects/{id}/recolor`：重写部件顶点色
 - `GET /api/projects/{id}/model`：当前几何预览
 - `GET /api/projects/{id}/textured-model`：当前贴图模型
 - `POST /api/projects/{id}/export`：导出 GLB / OBJ / FBX

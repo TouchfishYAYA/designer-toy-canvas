@@ -134,7 +134,7 @@ export class Workspace {
           for (let j = 0; j < inputMesh.mergeFromVert.length; j++) parent[root(inputMesh.mergeFromVert[j])] = root(inputMesh.mergeToVert[j]);
           const repaired = repairMesh({ ...data, indices: Uint32Array.from(inputMesh.triVerts, root) });
           try { solid = importSolid(meshFor(repaired)); }
-          catch { throw new Error('自动封口后仍不能构成有效实体，请先使用「补全此部件」后再切割；原模型未修改。'); }
+          catch { throw new Error('自动封口后仍不能构成有效实体，请调整分件或修复网格后再切割；原模型未修改。'); }
           repair = { holes: repaired.holes, removed: repaired.removed };
         }
         const partName = data.name || `${name}_${i + 1}`;

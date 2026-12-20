@@ -5,13 +5,12 @@
     原图生成 OpenAI Mask，H/P 系列 image-to-model 建模，再按 Mask 分割
   → 不满意 POST /resegment（原图重新生成 OpenAI Mask，基模不重建）
   → POST /complete（mesh/complete + 部件顶点色）
-  → POST /retry（单件重补，颜色沿用 seed）→ /recolor → /export。
+  → /export。
 """
 from __future__ import annotations
 
 import json
 import queue
-import random
 import re
 import threading
 import time
@@ -30,9 +29,8 @@ from core import config, exporters, mesh_ops
 from core.dovetail import save_revision as save_dovetail_revision
 from core.errors import ExportError, PipelineCancelled, TripoError
 from core.mask_colors import recolor_mask
-from core.super_completion import extract_part_image, generate_part_model, apply_part_model, input_alignment_artifacts
 from core.pipeline_smart import (
-    DEFAULT_HIGH_FACE_LIMIT,
+    DEFAULT_LOW_FACE_LIMIT,
     HIGH_FACE_LIMIT_MAX,
     HIGH_FACE_LIMIT_MIN,
     LOW_FACE_LIMIT_MAX,
@@ -49,7 +47,6 @@ from core.pipeline_smart import (
     run_mask_segment_round,
     run_openai_mask_segment_round,
     run_openai_mask_resegment_round,
-    run_recomplete_part,
     run_reference_mask_segment_round,
     run_smart_uv,
     run_texture,
@@ -59,7 +56,6 @@ from . import canvas_agent, workflow_agent
 from .jobstore import PROJECTS, SMART_JOBS_DIR, Project
 
 app = FastAPI(title="smart-segment")
-SUPER_COMPLETION_ENABLED = False
 
 app.add_middleware(
     CORSMiddleware,
@@ -76,28 +72,16 @@ class SegmentRequest(BaseModel):
     granularity: str = "medium"
 
 
-class RecolorRequest(BaseModel):
-    seed: int | None = None
-
-
 class ExportRequest(BaseModel):
     form: str
     format: str
     part_name: str | None = None
 
 
-class RetryRequest(BaseModel):
-    part_names: list[str]
-
-
 class MergePartsRequest(BaseModel):
     part_names: list[str]
     round_name: str
     revision_name: str | None = None
-
-
-class SuperCompleteRequest(MergePartsRequest):
-    view_source: Literal["original"] = "original"
 
 
 class DovetailMesh(BaseModel):
@@ -124,13 +108,6 @@ class DovetailRequest(MergePartsRequest):
     meshes: list[DovetailMesh] = Field(min_length=1, max_length=256)
     cuts: list[DovetailCut] = Field(default_factory=list, max_length=256)
     part_merges: list[dict] = Field(default_factory=list)
-
-
-class SuperPlacementRequest(BaseModel):
-    model_config = ConfigDict(allow_inf_nan=False)
-    offset: tuple[float, float, float] = (0, 0, 0)
-    rotation: tuple[float, float, float] = (0, 0, 0)
-    scale: float = Field(default=1, gt=0, le=10)
 
 
 class MaskChatRequest(BaseModel):
@@ -413,15 +390,11 @@ def _run_mask_chat(
         project.finish_task(save_fail)
 
 
-def _run_completion(project: Project, round_name: str, part_names: list[str] | None) -> None:
+def _run_completion(project: Project, round_name: str) -> None:
     try:
         segmented = _segment_result(project, round_name)
-        # 工作台的「补全模型」及单部件重补统一走 quick_cap。
         options = PipelineOptions(completion_mode="quick_cap")
-        if part_names is None:
-            result = run_complete_all(segmented, options, _progress(project), cancel_check=project.cancel_requested)
-        else:
-            result = run_recomplete_part(segmented, part_names, options, _progress(project), cancel_check=project.cancel_requested)
+        result = run_complete_all(segmented, options, _progress(project), cancel_check=project.cancel_requested)
         manifest = json.loads((project.workdir / "manifest.json").read_text(encoding="utf-8"))
         manifest_round = next(
             item for item in manifest["segment_rounds"] if item["name"] == round_name
@@ -508,8 +481,8 @@ async def create_project(
     name: str | None = Form(None),
     hint: str | None = Form(None),
     granularity: str = Form("medium"),
-    quality: str = Form("high"),
-    face_limit: int = Form(DEFAULT_HIGH_FACE_LIMIT),
+    quality: str = Form("low"),
+    face_limit: int = Form(DEFAULT_LOW_FACE_LIMIT),
     generate_texture: bool = Form(False),
     texture_pbr: bool = Form(True),
     texture_quality: str = Form("detailed"),
@@ -524,6 +497,8 @@ async def create_project(
     if not generate_only and mask_image is None and not (config.OPENAI_API_KEY or config.TRIPO_MOCK):
         raise HTTPException(409, "开始创造需要 OpenAI 生成原图 Mask：请在 .env 设置 OPENAI_API_KEY")
     _check_granularity(granularity)
+    # New creations always use P2, including callers with saved legacy options.
+    quality = "low"
     _check_quality(quality)
     _check_face_limit(quality, face_limit)
     _check_texture_quality(texture_quality)
@@ -1040,7 +1015,7 @@ def project_mask(project_id: str):
     return FileResponse(mask)
 
 
-# ---------------- 补全与重补 ----------------
+# ---------------- 整体补全 ----------------
 
 
 @app.post("/api/projects/{project_id}/complete", status_code=202)
@@ -1050,173 +1025,9 @@ def complete_project(project_id: str):
     round_name = _active_round(snap)["name"]
     _reserve_task(project, "complete", "准备补全模型")
     threading.Thread(
-        target=_run_completion, args=(project, round_name, None), daemon=True
+        target=_run_completion, args=(project, round_name), daemon=True
     ).start()
     return {"status": "running"}
-
-
-@app.post("/api/projects/{project_id}/retry", status_code=202)
-def retry_parts(project_id: str, req: RetryRequest):
-    project = _project(project_id)
-    snap = project.snapshot()
-    target = _active_round(snap)
-    groups = {group["name"]: group["part_names"] for group in target.get("part_merges", [])}
-    names = list(dict.fromkeys(
-        name for selection in req.part_names for name in groups.get(selection, [selection])
-    ))
-    if not names:
-        raise HTTPException(422, "part_names 至少需要一个部件名")
-    known = {part["name"] for part in target.get("parts", [])}
-    if unknown := set(names) - known:
-        raise HTTPException(422, f"未知部件: {', '.join(sorted(unknown))}")
-    _reserve_task(project, "complete", "准备补全部件")
-    threading.Thread(
-        target=_run_completion, args=(project, target["name"], names), daemon=True
-    ).start()
-    return {"status": "running", "part_names": names}
-
-
-# ---------------- 超级补全（独立建模） ----------------
-
-
-def _run_super_completion(project: Project, snap: dict, names: list[str], image) -> None:
-    try:
-        result = generate_part_model(project.workdir, image, snap.get("generation") or {}, _progress(project))
-        target = _active_round(snap)
-        reference = _active_result(snap)
-        labels = _part_labels(target)
-        result.update(round_name=target["name"], part_names=names,
-                      alignment_reference={"glb": reference.get("assembled_glb") or target["viewer_glb"],
-                                           "replacement_sources": reference.get("replacement_sources", {})},
-                      label=" + ".join(dict.fromkeys(labels.get(name, name) for name in names)))
-        result.update(apply_part_model(project.workdir, snap, result, persist=False))
-        manifest_path = project.workdir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest.setdefault("super_completions", []).append(result)
-        manifest["credits"] = float(manifest.get("credits", 0)) + result["credits"]
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        def save(data):
-            data.setdefault("super_completions", []).append(result)
-            data.update(status="success", stage="completed", progress=100,
-                        message="超级补全已生成，请在结果窗口中预览并选择是否应用", error=None,
-                        credits=float(data.get("credits", 0)) + result["credits"])
-
-        project.mutate(save)
-    except Exception as exc:
-        _fail(project, exc)
-
-
-@app.post("/api/projects/{project_id}/super-complete", status_code=202)
-def super_complete_project(project_id: str, req: SuperCompleteRequest):
-    if not SUPER_COMPLETION_ENABLED:
-        raise HTTPException(409, "超级补全暂时停用")
-    _check_key()
-    project = _project(project_id)
-    # Reserve the project before dispatch, so double clicks cannot submit twice.
-    with project._lock:
-        snap = project.snapshot()
-        target = _active_round(snap)
-        if (snap["status"] == "running" or req.round_name != target["name"]
-                or req.revision_name != snap.get("active_revision")):
-            raise HTTPException(409, "模型正在更新，请重新选择部件")
-        groups = {g["name"]: g["part_names"] for g in target.get("part_merges", [])}
-        grouped = {name for members in groups.values() for name in members}
-        known = {part["name"] for part in _active_result(snap).get("parts", [])}
-        visible = (known - grouped) | {name for name, members in groups.items() if known.intersection(members)}
-        if len(req.part_names) != 1 or not set(req.part_names).issubset(visible):
-            raise HTTPException(422, "请单选当前模型中的一个部件或合并组")
-        names = list(dict.fromkeys(name for selection in req.part_names for name in groups.get(selection, [selection])))
-        origins = _active_result(snap).get("replacement_sources", {})
-        names = list(dict.fromkeys(member for name in names for member in origins.get(name, [name])))
-        try:
-            image = extract_part_image(target, names, (snap.get("generation") or {}).get("image_path"))
-        except (ValueError, OSError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-        project.update(status="running", stage="super_complete", progress=0,
-                       message="按 Mask 提取部件原图并生成独立模型", error=None)
-    threading.Thread(target=_run_super_completion, args=(project, snap, names, image), daemon=True).start()
-    return {"status": "running"}
-
-
-def _apply_super_result(project: Project, result: dict, placement: dict | None = None) -> dict:
-    with project._lock:
-        placement = placement or SuperPlacementRequest().model_dump(mode="json")
-        snap = project.snapshot()
-        current = _active_result(snap)
-        if (current.get("super_result_id") == result["id"]
-                and current.get("alignment", {}).get("placement") == placement
-                and (result.get("view_source") != "original"
-                     or current.get("alignment", {}).get("automatic", {}).get("version") == 1)):
-            return snap
-        revision = apply_part_model(project.workdir, snap, result, placement=placement)
-
-        def save(data):
-            _active_round(data).setdefault("revisions", []).append(revision)
-            data.update(active_revision=revision["name"], status="success", stage="completed",
-                        progress=100, message="超级补全已替换到场景", error=None)
-
-        return project.mutate(save)
-
-
-@app.post("/api/projects/{project_id}/super-completions/{result_id}/apply")
-def apply_super_result(project_id: str, result_id: str, req: SuperPlacementRequest | None = None):
-    if not SUPER_COMPLETION_ENABLED:
-        raise HTTPException(409, "超级补全暂时停用")
-    project = _project(project_id)
-    with project._lock:
-        snap = project.snapshot()
-        if snap["status"] == "running":
-            raise HTTPException(409, "有任务正在运行，请稍候")
-        result = next((r for r in snap.get("super_completions", []) if r["id"] == result_id), None)
-        if result is None:
-            raise HTTPException(404, "超级补全结果不存在")
-        try:
-            return _apply_super_result(project, result, (req or SuperPlacementRequest()).model_dump(mode="json"))
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-
-
-@app.get("/api/projects/{project_id}/super-completions/{result_id}/{artifact}")
-def super_completion_artifact(project_id: str, result_id: str, artifact: str, placement: str | None = None):
-    project = _project(project_id)
-    snap = project.snapshot()
-    results = snap.get("super_completions", [])
-    result = next((item for item in results if item["id"] == result_id), None)
-    if result and artifact in {"input-alignment", "input-original", "input-transform"}:
-        try:
-            with project._lock:
-                artifacts = input_alignment_artifacts(project.workdir, result)
-            key = {"input-alignment": "input_alignment_image", "input-original": "input_original_canvas",
-                   "input-transform": "input_transform_json"}[artifact]
-            return FileResponse(artifacts[key], media_type="application/json" if artifact == "input-transform" else "image/png")
-        except (ValueError, OSError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-    if result and artifact == "alignment-report":
-        try:
-            with project._lock:
-                preview = apply_part_model(project.workdir, snap, result, persist=False)
-            return preview["auto_alignment"]
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-    if artifact in {"scene", "placed"} and result:
-        try:
-            values = (SuperPlacementRequest.model_validate_json(placement) if placement else SuperPlacementRequest()).model_dump(mode="json")
-            with project._lock:
-                preview = apply_part_model(project.workdir, project.snapshot(), result, persist=False,
-                                           placement=values, include_others=artifact == "scene")
-                content = Path(preview["preview_glb"]).read_bytes()
-            return Response(content, media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
-        except (ValueError, ValidationError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-    key = {"image": "input_image", "model": "model_glb", "scene": "preview_glb",
-           "comparison": "comparison_image", "comparison-source": "comparison_source_image",
-           "comparison-report": "comparison_json", "crop": "crop_json"}.get(artifact)
-    path = (result or {}).get(key) if key else (result or {}).get("view_images", {}).get(artifact)
-    if not path or not Path(path).is_file():
-        raise HTTPException(404, "超级补全产物不存在")
-    suffix, media = ("glb", "model/gltf-binary") if artifact in {"model", "scene"} else ("json", "application/json") if artifact in {"crop", "comparison-report"} else ("png", "image/png")
-    return FileResponse(path, media_type=media, filename=f"super_{result_id[:8]}_{artifact}.{suffix}")
 
 
 # ---------------- 智能 UV ----------------
@@ -1343,52 +1154,6 @@ def textured_model(project_id: str):
     return FileResponse(
         path, media_type="model/gltf-binary", filename=f"{project_id[:8]}_textured.glb"
     )
-
-
-# ---------------- 随机换色 ----------------
-
-
-@app.post("/api/projects/{project_id}/recolor")
-def recolor_project(project_id: str, req: RecolorRequest):
-    """按部件重新随机赋顶点色：重写 viewer.glb，视口与后续导出保持一致。"""
-    project = _project(project_id)
-    snap = project.snapshot()
-    if not snap.get("active_revision"):
-        raise HTTPException(409, "尚无补全结果")
-    source = project.workdir / "completed.glb"
-    if not source.exists():
-        raise HTTPException(409, "尚无补全结果")
-    seed = req.seed if req.seed is not None else random.randrange(2**31)
-    parts = mesh_ops.load_parts(source)
-    mesh_ops.apply_vertex_colors(parts, mesh_ops.random_palette(len(parts), seed))
-    exporters.export_glb_combined(parts, project.workdir / "viewer.glb")
-    infos = [part.info() for part in parts]
-
-    def save(data):
-        target = _round(data, data["active_round"])
-        for rev in target.get("revisions", []):
-            if rev["name"] == data["active_revision"]:
-                rev["palette_seed"] = seed
-                rev["parts"] = infos
-
-    project.mutate(save)
-
-    # 同步 manifest：后续重补从 manifest 读上一修订的 palette_seed，
-    # 不同步会导致重补后颜色跳回换色前
-    manifest_path = project.workdir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for manifest_round in manifest["segment_rounds"]:
-        if manifest_round["name"] != snap["active_round"]:
-            continue
-        for manifest_rev in manifest_round.get("revisions", []):
-            if manifest_rev["name"] == snap["active_revision"]:
-                manifest_rev["palette_seed"] = seed
-                manifest_rev["parts"] = infos
-    manifest["parts"] = infos
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return {"parts": infos, "seed": seed}
 
 
 # ---------------- 导出 ----------------
@@ -1605,6 +1370,10 @@ def set_proxy(req: ProxyRequest):
 
 
 # 生产模式：npm run build 后由后端直接伺服前端
+from .repair import register as register_repair
+import sys
+register_repair(app, sys.modules[__name__])
+
 _dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 if _dist.exists():
     app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")

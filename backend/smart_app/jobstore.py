@@ -92,7 +92,6 @@ class Project:
             status="failed",
             message="任务已中断",
             error="服务重启中断了本次任务，请重新发起该操作（已完成的轮次与补全结果仍保留）",
-            super_reference=None,
         )
 
     def subscribe(self) -> queue.Queue:
