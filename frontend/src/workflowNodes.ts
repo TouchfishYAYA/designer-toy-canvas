@@ -104,6 +104,7 @@ export const NODES = {
 
 export type NodeKind = keyof typeof NODES;
 export const definitions: Record<NodeKind, Definition> = NODES;
+export const SUPER_COMPLETION_NODE_KINDS = new Set<NodeKind>(["super", "applySuper", "previewSuper"]);
 export function inputSlots(kind: NodeKind) {
   const def = definitions[kind];
   if (def.slots) return Object.entries(def.slots).map(([key, s]) => ({ key, label: s.label, ports: [s.port] }));
@@ -247,6 +248,7 @@ export async function executeNode(
   kind: NodeKind, values: NodeValues, files: Partial<Record<string, File>>, input: NodeOutput | undefined,
   host: WorkflowHost, progress: NodeProgress, task?: TaskControl,
 ): Promise<NodeOutput | undefined> {
+  if (SUPER_COMPLETION_NODE_KINDS.has(kind)) throw new Error("超级补全暂时停用");
   task?.signal.throwIfAborted();
   if (kind === "image" || kind === "photo") {
     if (!files.image) throw new Error("请在节点参数中选择参考图");

@@ -11,8 +11,8 @@ export interface PartInfo {
 }
 
 export interface Revision {
-  super_result_id?: string;
-  alignment?: { placement?: SuperPlacement };
+  dovetail_cuts?: DovetailCut[];
+  dovetail_sources?: Record<string, string>;
   name: string;
   task_id: string;
   part_names: string[] | null;
@@ -27,6 +27,23 @@ export interface Revision {
   uv_render?: string | null;
   parts: PartInfo[];
   credits: number;
+}
+
+export interface DovetailCut {
+  a: string; b: string; center: number[]; radius: number;
+  n: number[]; u: number[]; v: number[]; keyed: boolean;
+}
+
+export interface DovetailMesh {
+  name: string; source: string; positions: number[]; indices: number[];
+}
+
+export function saveDovetail(snap: ProjectSnapshot, partNames: string[], meshes: DovetailMesh[], cuts: DovetailCut[]): Promise<ProjectSnapshot> {
+  return request(`/api/projects/${snap.id}/dovetail`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ round_name: snap.active_round, revision_name: snap.active_revision,
+      part_merges: snap.rounds.find(r => r.name === snap.active_round)?.part_merges ?? [], part_names: partNames, meshes, cuts }),
+  });
 }
 
 export interface SegmentRound {
@@ -90,7 +107,48 @@ export interface ProjectSnapshot {
   rounds: SegmentRound[];
   active_round: string | null;
   active_revision: string | null;
+  active_repair?: string;
+  repair_runs?: RepairRun[];
   credits: number;
+}
+
+export interface RepairRun {
+  id: string;
+  binding: { round_name: string; revision_name: string | null; part_merges: NonNullable<SegmentRound["part_merges"]> };
+  status: string;
+  part_count: number;
+  part_labels: Record<string, string>;
+  error?: string;
+  applied_revision?: string;
+  manual_review?: {part_names: string[]; status: string; assembly_status: string};
+  report?: {
+    status: string; candidate: boolean; reference: boolean; reference_error?: string; reference_driven?: boolean;
+    parts: {name: string; status: string; issues: string[]; before?: {boundary_edges: number};
+      after?: {watertight: boolean}; surface_p95_ratio?: number; strategy?: string;
+      paired_surface?: boolean; self_intersections?: {proper_pairs: number; coplanar_pairs: number};
+      added_faces?: number; removed_faces?: number; surface_max_ratio?: number;
+      cavity?: {removed_volume_ratio: number}; plan?: {reason?: string} | null}[];
+    collisions: {a: string; b: string; volume: number}[];
+    unchecked_parts: string[]; path_status: string; limits: string;
+  };
+}
+
+export const repairArtifactUrl = (id: string, run: string, kind: string): string =>
+  `${apiRoot}/projects/${id}/repairs/${run}/${kind}`;
+
+export function startRepair(snap: ProjectSnapshot, reference: boolean, referenceRunId?: string): Promise<ProjectSnapshot> {
+  return tripoRequest(`${apiRoot}/projects/${snap.id}/repairs`, {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({round_name: snap.active_round, revision_name: snap.active_revision,
+      part_merges: snap.rounds.find(r => r.name === snap.active_round)?.part_merges ?? [], generate_reference: reference,
+      reference_run_id: referenceRunId})});
+}
+export function repairAction(id: string, run: string, action: "resume" | "apply" | "restore"): Promise<ProjectSnapshot> {
+  return tripoRequest(`${apiRoot}/projects/${id}/repairs/${run}/${action}`, {method: "POST"});
+}
+
+export function adoptRepair(id: string, run: string, parts: string[]): Promise<ProjectSnapshot> {
+  return tripoRequest(`${apiRoot}/projects/${id}/repairs/${run}/adopt`, {method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({part_names: parts, accept_unchecked: true})});
 }
 
 export interface Settings {
@@ -127,7 +185,7 @@ export interface SegmentOptions {
 
 export type ModelQuality = "high" | "low";
 
-/** 创建项目：可选上传分割图；有 Mask 走 mesh/segment v2，否则走 smartsegment。 */
+/** 创建项目：用原图建模并分割；可直接上传 Mask 作为分割参考。 */
 export async function createProject(
   image: File,
   options: SegmentOptions & {
@@ -155,7 +213,7 @@ export async function createProject(
   if (name) fd.append("name", name);
   if (options.hint) fd.append("hint", options.hint);
   fd.append("granularity", options.granularity);
-  fd.append("quality", options.quality ?? "high");
+  fd.append("quality", "low");
   fd.append("face_limit", String(options.faceLimit));
   fd.append("generate_texture", String(options.generateTexture ?? false));
   fd.append("generate_only", String(options.generateOnly ?? false));

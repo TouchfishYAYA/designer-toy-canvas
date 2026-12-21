@@ -18,6 +18,9 @@ from core.super_completion import extract_part_mask, render_part_views, generate
 
 class SuperCompletionTests(unittest.TestCase):
     def setUp(self):
+        enabled = patch.object(api, "SUPER_COMPLETION_ENABLED", True)
+        enabled.start()
+        self.addCleanup(enabled.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -33,6 +36,16 @@ class SuperCompletionTests(unittest.TestCase):
             "parts": [{"name": "head", "color": [255, 0, 0]}, {"name": "hair", "color": [0, 0, 255]}],
             "part_merges": [{"name": "merged_1", "part_names": ["head", "hair"], "color": [255, 0, 0]}],
         }
+
+    def test_feature_is_disabled_by_default(self):
+        with patch.object(api, "SUPER_COMPLETION_ENABLED", False):
+            request = api.SuperCompleteRequest(part_names=["head"], round_name="round_001")
+            with self.assertRaises(api.HTTPException) as create:
+                api.super_complete_project("test", request)
+            self.assertEqual(create.exception.status_code, 409)
+            with self.assertRaises(api.HTTPException) as apply:
+                api.apply_super_result("test", "missing")
+            self.assertEqual(apply.exception.status_code, 409)
 
     def test_isolation_and_aspect(self):
         image = extract_part_mask(self.round, ["head"])

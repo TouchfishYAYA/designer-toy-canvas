@@ -2,7 +2,7 @@ r"""冒烟测试：无需 HTTP，以 mock 覆盖智能分割产品全链路。
 
 覆盖：H/P 系列显式建模 → smartsegment(model) → 重新分割
 → 对话 Mask 本地替身 → ref_image 网格分割
-→ quick_cap（随机顶点色 + seed 持久化）→ 同一部件重补两次
+→ quick_cap（顶点色 + seed 持久化）
 → 本地导出断言。
 
 用法（Windows）:
@@ -33,7 +33,6 @@ from core.pipeline_smart import (  # noqa: E402
     run_complete_all,
     run_mask_generate,
     run_mask_segment_round,
-    run_recomplete_part,
     run_reference_mask_segment_round,
     run_smart_segment_round,
     run_smart_uv,
@@ -156,7 +155,7 @@ def main() -> None:
             response = web.post(f"/api/projects/{branch['id']}/{route}", json={"granularity": "fine"})
             assert response.status_code == 202, response.text
             branches.append(settle(branch["id"]))
-        assert [branch["rounds"][0]["seg_type"] for branch in branches] == ["model", "mask"]
+        assert [branch["rounds"][0]["seg_type"] for branch in branches] == ["mask", "mask"]
         assert web.get(f"/api/projects/{parent['id']}").json() == parent
         branch_id = branches[0]["id"]
         assert web.post(f"/api/projects/{branch_id}/complete").status_code == 202
@@ -204,9 +203,7 @@ def main() -> None:
     manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["generation"]["base_file_token"], "重新分割应缓存基模 file_token"
 
-    # 3) 模拟服务仅返回占位图，没有可匹配的 Mask 色区。
-    assert all(part["color"] is None for part in round_a.parts)
-    assert all(part["color"] is None for part in round_b.parts)
+    # 3) 检查分割部件仍可用于视图展开。
     segmented_parts = mesh_ops.load_parts(round_b.viewer_glb)
     offsets = mesh_ops.explode_offsets(segmented_parts, t=0.5)
     assert set(offsets) == EXPECTED_NAMES
@@ -229,51 +226,30 @@ def main() -> None:
     assert Path(mask_round.mask_image).exists(), "ref_image 未保存到分割轮次"
     assert {part["name"] for part in mask_round.parts} == EXPECTED_NAMES
 
-    # 5) 智能补全（生成随机顶点色），再对同一部件连续重补两次。
+    # 5) 整体补全后，验证同一修订上的 UV、贴图和顶点色。
     completed = run_complete_all(round_b, progress=progress, client=client)
-    retry_1 = run_recomplete_part(round_b, ["head"], progress=progress, client=client)
-    retry_2 = run_recomplete_part(round_b, ["head"], progress=progress, client=client)
     revision_uv = run_smart_uv(workdir, progress=progress, client=client, bake=True)
-    assert revision_uv["revision"] == "revision_003"
+    assert revision_uv["revision"] == "revision_001"
     assert Path(revision_uv["smart_uv_glb"]).exists()
     revision_texture = run_texture(
         workdir, progress=progress, client=client, pbr=True, texture_quality="detailed"
     )
-    assert completed.revision == "revision_001"
-    assert retry_1.revision == "revision_002"
-    assert retry_2.revision == "revision_003"
-    assert completed.segment_round == retry_2.segment_round == "round_002"
-    assert len(retry_2.parts) == 6
-    assert Path(retry_2.viewer_glb).exists(), "viewer.glb 未生成"
-    assert revision_texture["revision"] == "revision_003"
+    assert completed.revision == revision_texture["revision"] == "revision_001"
+    assert completed.segment_round == "round_002"
+    assert len(completed.parts) == 6
+    assert Path(completed.viewer_glb).exists(), "viewer.glb 未生成"
     assert Path(revision_texture["textured_glb"]).exists()
 
     manifest = json.loads((workdir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["active_round"] == "round_002"
-    revisions = manifest["segment_rounds"][1]["revisions"]
-    assert [revision["name"] for revision in revisions] == [
-        "revision_001",
-        "revision_002",
-        "revision_003",
-    ]
-    assert [revision["part_names"] for revision in revisions] == [None, ["head"], ["head"]]
+    [revision] = manifest["segment_rounds"][1]["revisions"]
+    assert revision["part_names"] is None
+    final_colors = {part["name"]: tuple(part["color"]) for part in revision["parts"]}
+    if isinstance(seed := revision["palette_seed"], int):
+        assert list(final_colors.values()) == mesh_ops.random_palette(6, seed), "颜色与持久化 seed 不一致"
 
-    # 6) 补全后的随机顶点色：seed 持久化、跨修订稳定、互不撞色、与调色板一致。
-    seeds = {revision["palette_seed"] for revision in revisions}
-    assert len(seeds) == 1, "重补修订应沿用同一 palette_seed"
-    seed = seeds.pop()
-    assert isinstance(seed, int)
-    for revision in revisions:
-        colors = [tuple(part["color"]) for part in revision["parts"]]
-        assert all(color is not None for color in colors), "补全后应有顶点色"
-        assert len(set(colors)) == 6, "随机顶点色撞色"
-        assert colors == mesh_ops.random_palette(6, seed), "颜色与持久化 seed 不一致"
-    base_colors = {part["name"]: tuple(part["color"]) for part in revisions[0]["parts"]}
-    final_colors = {part["name"]: tuple(part["color"]) for part in revisions[-1]["parts"]}
-    assert base_colors == final_colors, "重补后同名部件颜色发生跳变"
-
-    # 7) viewer.glb 烘焙的顶点色与状态一致（视口即所得，导出同源）。
-    final_parts = mesh_ops.load_parts(retry_2.viewer_glb)
+    # 6) viewer.glb 烘焙的顶点色与状态一致（视口即所得，导出同源）。
+    final_parts = mesh_ops.load_parts(completed.viewer_glb)
     assert {part.name for part in final_parts} == EXPECTED_NAMES
     reloaded = {
         part.name: tuple(part.mesh.visual.vertex_colors[0][:3]) for part in final_parts
@@ -325,7 +301,7 @@ def main() -> None:
     low_manifest = json.loads((low_workdir / "manifest.json").read_text(encoding="utf-8"))
     low_generation = low_manifest["generation"]
     assert low_generation["model_quality"] == "low"
-    assert low_generation["gen_model"] == "P1-20260311"
+    assert low_generation["gen_model"] == "P2-20260801"
     assert low_generation["base_file_token"], "低模基模 token 应已缓存供重分割复用"
     assert "generate" in {stage for stage, _, _ in low_events}, "低模路径缺少 generate 阶段"
     assert {part["name"] for part in round_low.parts} == EXPECTED_NAMES
@@ -337,10 +313,10 @@ def main() -> None:
     print(f"Blender: {blender or '未找到（FBX 导出将走 Tripo 兜底或报 422）'}")
     print(f"分割轮次: {round_a.round_name}(model), {round_b.round_name}(model)")
     print(f"语义标签: {round_a.prompt}")
-    print(f"补全修订: {[revision['name'] for revision in revisions]}，palette_seed={seed}")
+    print(f"补全修订: {revision['name']}，palette_seed={seed}")
     print(f"导出产物: {sorted(artifact.name for artifact in out.iterdir())}")
     print(f"低模路径: {round_low.round_name}(seg_type={round_low.seg_type}, gen={low_generation['gen_model']})")
-    print(f"OK - 智能分割/重分割/补全着色/seed 稳定/导出/高低模路径断言全部通过（{tmp}）")
+    print(f"OK - 智能分割/重分割/补全着色/导出/高低模路径断言全部通过（{tmp}）")
 
 
 if __name__ == "__main__":

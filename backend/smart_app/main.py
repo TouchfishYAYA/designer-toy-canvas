@@ -18,6 +18,7 @@ from dataclasses import asdict
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
+import sys
 
 from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -27,6 +28,7 @@ from PIL import Image
 
 from core import config, exporters, mesh_ops
 from core.pose_views import generate_view
+from core.dovetail import save_revision as save_dovetail_revision
 from core.errors import ExportError, PipelineCancelled, TripoError
 from core.mask_colors import recolor_mask
 from core.super_completion import extract_part_mask, generate_part_model, apply_part_model
@@ -58,6 +60,7 @@ from .tripo_session import TripoSessionMiddleware, job_thread
 from .jobstore import PROJECTS, Project, project_root
 
 app = FastAPI(title="smart-segment")
+SUPER_COMPLETION_ENABLED = False
 app.include_router(pose.router)
 
 app.add_middleware(TripoSessionMiddleware)
@@ -88,6 +91,32 @@ class MergePartsRequest(BaseModel):
     part_names: list[str]
     round_name: str
     revision_name: str | None = None
+
+
+class DovetailMesh(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    name: str
+    source: str
+    positions: list[float] = Field(min_length=12, max_length=6000000)
+    indices: list[int] = Field(min_length=12, max_length=12000000)
+
+
+class DovetailCut(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    a: str
+    b: str
+    center: tuple[float, float, float]
+    radius: float = Field(gt=0)
+    n: tuple[float, float, float]
+    u: tuple[float, float, float]
+    v: tuple[float, float, float]
+    keyed: bool = False
+
+
+class DovetailRequest(MergePartsRequest):
+    meshes: list[DovetailMesh] = Field(min_length=1, max_length=256)
+    cuts: list[DovetailCut] = Field(default_factory=list, max_length=256)
+    part_merges: list[dict] = Field(default_factory=list)
 
 
 class SuperCompleteRequest(MergePartsRequest):
@@ -932,6 +961,31 @@ def project_model(project_id: str):
     return FileResponse(path, media_type="model/gltf-binary")
 
 
+@app.post("/api/projects/{project_id}/dovetail")
+def save_dovetail(project_id: str, req: DovetailRequest):
+    project = _project(project_id)
+    with project._lock:
+        snap = project.snapshot()
+        target = _active_round(snap)
+        if (snap["status"] == "running" or req.round_name != snap["active_round"]
+                or req.revision_name != snap.get("active_revision")
+                or req.part_merges != target.get("part_merges", [])):
+            raise HTTPException(409, "模型版本已变化或有任务正在运行，请重新打开切割面板")
+        try:
+            revision = save_dovetail_revision(project.workdir, snap, req.part_names,
+                                             [m.model_dump() for m in req.meshes],
+                                             [c.model_dump() for c in req.cuts])
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        def save(data):
+            _active_round(data).setdefault("revisions", []).append(revision)
+            data.update(active_revision=revision["name"], status="success", stage="completed",
+                        progress=100, message="切割与燕尾榫已保存", error=None)
+
+        return project.mutate(save)
+
+
 @app.post("/api/projects/{project_id}/merge-parts")
 def merge_project_parts(project_id: str, req: MergePartsRequest):
     project = _project(project_id)
@@ -1149,6 +1203,8 @@ def _wait_for_super_reference(project: Project, result_id: str, label: str, inde
 
 @app.post("/api/projects/{project_id}/super-complete", status_code=202)
 def super_complete_project(project_id: str, req: SuperCompleteRequest):
+    if not SUPER_COMPLETION_ENABLED:
+        raise HTTPException(409, "超级补全暂时停用")
     _check_key()
     view_source = req.view_source
     project = _project(project_id)
@@ -1242,6 +1298,8 @@ def _apply_super_result(project: Project, result: dict, placement: dict | None =
 
 @app.post("/api/projects/{project_id}/super-completions/{result_id}/apply")
 def apply_super_result(project_id: str, result_id: str, req: SuperPlacementRequest | None = None):
+    if not SUPER_COMPLETION_ENABLED:
+        raise HTTPException(409, "超级补全暂时停用")
     project = _project(project_id)
     with project._lock:
         snap = project.snapshot()
@@ -1551,6 +1609,11 @@ def forest_background():
     if not path.is_file():
         raise HTTPException(404, "未配置工作台背景图")
     return FileResponse(path)
+
+
+from .repair import register as register_repair
+
+register_repair(app, sys.modules[__name__])
 
 
 # 生产模式：npm run build 后由后端直接伺服前端

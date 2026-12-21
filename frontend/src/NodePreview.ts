@@ -13,7 +13,6 @@ export class NodePreview {
   private readonly picture = document.createElement("img");
   private readonly tools = document.createElement("div");
   private readonly partLabels = document.createElement("div");
-  private readonly superResults = document.createElement("div");
   private readonly studio = document.createElement("div");
   private readonly maskEditor = new MaskEditor();
   private readonly editors = new Map<string, { frame: HTMLIFrameElement; project?: string; ready: Promise<void>; stop(): void; failed?: boolean }>();
@@ -45,8 +44,6 @@ export class NodePreview {
     this.partLabels.className = "node-preview-tools";
     this.partLabels.setAttribute("aria-label", "部件标签");
     this.partLabels.hidden = true;
-    this.superResults.className = "node-preview-tools";
-    this.superResults.hidden = true;
     this.studio.className = "node-preview-studio";
     this.studio.hidden = true;
     this.explode.type = "range";
@@ -124,7 +121,7 @@ export class NodePreview {
     head.append(this.title, this.button("关闭", () => this.dialog.close()));
     const result = document.createElement("section");
     result.className = "node-preview-result";
-    result.append(this.status, this.superResults, this.viewport, this.picture, this.maskEditor.root, this.tools, this.partLabels, this.studio);
+    result.append(this.status, this.viewport, this.picture, this.maskEditor.root, this.tools, this.partLabels, this.studio);
     const body = document.createElement("div");
     body.className = "node-preview-body";
     body.append(result, this.parameters);
@@ -202,8 +199,6 @@ export class NodePreview {
   private clearImage(): void {
     this.changeView = undefined;
     this.displayedProject = undefined;
-    this.superResults.hidden = true;
-    this.superResults.replaceChildren();
     if (this.imageUrl) URL.revokeObjectURL(this.imageUrl);
     this.imageUrl = undefined;
     this.picture.removeAttribute("src");
@@ -269,23 +264,7 @@ export class NodePreview {
         this.showImage(maskCandidateUrl(snap.id, result.candidate));
         return;
       }
-      const url = result.port === "super" ? superArtifactUrl(snap.id, result.result, "scene") :
-        active?.textured_glb ? texturedModelUrl(snap.id) : modelUrl(snap.id);
-      if (result.port === "super" && (result.results?.length ?? 0) > 1) {
-        const ids = new Set(result.results);
-        const select = document.createElement("select");
-        const label = document.createElement("label");
-        label.append("预览部件", select);
-        for (const item of snap.super_completions ?? []) {
-          if (ids.has(item.id)) select.add(new Option(item.label, item.id));
-        }
-        select.value = result.result;
-        select.addEventListener("change", () => {
-          void this.show(title, kind, values, { ...result, result: select.value }, description, false, editMask, pickPart, onViewChange);
-        });
-        this.superResults.append(label);
-        this.superResults.hidden = false;
-      }
+      const url = active?.textured_glb ? texturedModelUrl(snap.id) : modelUrl(snap.id);
       this.viewport.hidden = false;
       const viewer = this.viewer ??= new Viewer(this.viewport);
       viewer.onSelect = () => {};
