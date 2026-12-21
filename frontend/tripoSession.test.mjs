@@ -76,3 +76,15 @@ test("cancelling verification never revives a cleared credential", async () => {
   assert.equal(sessions.connection().connected, false);
   assert.equal(values.size, 0);
 });
+
+test("legacy OpenAI session key is removed and requests use Tripo credentials only", async () => {
+  values.set("workbench.openai.session", JSON.stringify({ key: "legacy-key" }));
+  const restored = await reload(4);
+  assert.equal(values.has("workbench.openai.session"), false);
+  await restored.verifyTripo("cn", "test-cn", false, signal);
+  await restored.tripoFetch("/api/workflow-agent", { method: "POST" });
+  const sent = calls.at(-1).headers;
+  assert.equal(sent.get("Authorization"), "Bearer test-cn");
+  assert.equal(sent.has("X-OpenAI-Key"), false);
+  assert.equal(sent.has("X-OpenAI-Base-URL"), false);
+});

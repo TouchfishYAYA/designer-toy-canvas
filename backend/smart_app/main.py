@@ -31,7 +31,6 @@ from core.pose_views import generate_view
 from core.dovetail import save_revision as save_dovetail_revision
 from core.errors import ExportError, PipelineCancelled, TripoError
 from core.mask_colors import recolor_mask
-from core.super_completion import extract_part_mask, generate_part_model, apply_part_model
 from core.pipeline_smart import (
     DEFAULT_HIGH_FACE_LIMIT,
     HIGH_FACE_LIMIT_MAX,
@@ -60,7 +59,6 @@ from .tripo_session import TripoSessionMiddleware, job_thread
 from .jobstore import PROJECTS, Project, project_root
 
 app = FastAPI(title="smart-segment")
-SUPER_COMPLETION_ENABLED = False
 app.include_router(pose.router)
 
 app.add_middleware(TripoSessionMiddleware)
@@ -117,18 +115,6 @@ class DovetailRequest(MergePartsRequest):
     meshes: list[DovetailMesh] = Field(min_length=1, max_length=256)
     cuts: list[DovetailCut] = Field(default_factory=list, max_length=256)
     part_merges: list[dict] = Field(default_factory=list)
-
-
-class SuperCompleteRequest(MergePartsRequest):
-    view_source: Literal["ai", "model", "direct", "original"] = "ai"
-    prompt: str = Field(default="", max_length=1000)
-
-
-class SuperPlacementRequest(BaseModel):
-    model_config = ConfigDict(allow_inf_nan=False)
-    offset: tuple[float, float, float] = (0, 0, 0)
-    rotation: tuple[float, float, float] = (0, 0, 0)
-    scale: float = Field(default=1, gt=0, le=10)
 
 
 class MaskChatRequest(BaseModel):
@@ -345,6 +331,7 @@ def _run_reference_mask_segment(
 def _run_mask_chat(
     project: Project, message: str, prior_stage: str | None, retry: bool = False,
     reference_image: Path | None = None,
+    edited_mask: bytes | None = None, edited_mask_context: str | None = None,
 ) -> None:
     """生成 Mask 候选；结束后恢复原 stage，避免主视图状态回退。
 
@@ -353,11 +340,11 @@ def _run_mask_chat(
     try:
         snap = project.snapshot()
         round_data = _active_round(snap) if snap.get("active_round") else {}
-        mask_context = _edited_mask_context(round_data)
+        mask_context = edited_mask_context or _edited_mask_context(round_data)
         result = run_mask_generate(
             project.workdir, message, _progress(project), cancel_check=project.cancel_requested, retry=retry,
             edited_mask_context=mask_context,
-            edited_mask=_round_mask(round_data) if mask_context else None,
+            edited_mask=edited_mask if edited_mask is not None else (_round_mask(round_data) if mask_context else None),
             reference_image=reference_image,
         )
 
@@ -676,11 +663,17 @@ def mask_chat(project_id: str, req: MaskChatRequest):
     snap = project.snapshot()
     if snap.get("generation") is None:
         raise HTTPException(409, "基模尚未生成，请先完成首轮智能分割")
+    return _start_mask_chat(project, snap, req.message, req.retry)
+
+
+def _start_mask_chat(project: Project, snap: dict, raw_message: str, retry: bool,
+                     *, reference_image: Path | None = None, edited_mask: bytes | None = None,
+                     edited_mask_context: str | None = None):
     if snap.get("status") == "running":
         raise HTTPException(409, "有任务正在运行，请稍候")
-    message = (req.message or "").strip()
-    if not message:
-        raise HTTPException(422, "对话内容不能为空")
+    message = (raw_message or "").strip()
+    if not 1 <= len(message) <= 1000:
+        raise HTTPException(422, "请输入 1–1000 字的 Mask 修改描述")
     pending_chat = snap.get("mask_chat") or {
         "messages": [],
         "candidates": 0,
@@ -694,7 +687,7 @@ def mask_chat(project_id: str, req: MaskChatRequest):
         (m for m in reversed(pending_chat["messages"]) if m.get("role") == "user"),
         None,
     )
-    if not (req.retry and last_user and last_user.get("text") == message):
+    if not (retry and last_user and last_user.get("text") == message):
         pending_chat["messages"] = [
             *pending_chat["messages"],
             {"role": "user", "text": message},
@@ -709,9 +702,47 @@ def mask_chat(project_id: str, req: MaskChatRequest):
     )
     job_thread(
         target=_run_mask_chat,
-        args=(project, message, snap.get("stage"), req.retry),
+        args=(project, message, snap.get("stage"), retry),
+        kwargs={"reference_image": reference_image, "edited_mask": edited_mask,
+                "edited_mask_context": edited_mask_context},
     ).start()
     return {"status": "running"}
+
+
+@app.post("/api/projects/{project_id}/mask-chat-image", status_code=202)
+async def mask_chat_image(project_id: str, image: UploadFile, message: str = Form(...),
+                          labels: str = Form("{}"), retry: bool = Form(False)):
+    """Continue a node's Mask conversation using its current edited Mask as context."""
+    _check_key()
+    project = _project(project_id)
+    snap = project.snapshot()
+    if snap.get("workflow_output") != "image":
+        raise HTTPException(409, "此接口只用于图像 Mask 节点")
+    if snap.get("status") == "running":
+        raise HTTPException(409, "有任务正在运行，请稍候")
+    _check_image(image)
+    mask = await image.read(12 * 1024 * 1024 + 1)
+    if not mask or len(mask) > 12 * 1024 * 1024:
+        raise HTTPException(422, "Mask 图片须小于 12 MiB")
+    try:
+        names = json.loads(labels)
+        if not isinstance(names, dict) or len(names) > 64 or any(
+            not isinstance(name, str) or not isinstance(color, str) or len(name) > 120
+            or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color) for name, color in names.items()
+        ):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(422, "Mask 标签格式无效") from None
+    reference = next((project.workdir / f"input{suffix}" for suffix in ALLOWED_IMAGE_SUFFIXES
+                      if (project.workdir / f"input{suffix}").is_file()), None)
+    if reference is None:
+        raise HTTPException(409, "项目缺少原始参考图")
+    context = "Current Mask labels and colors: " + (
+        ", ".join(f"{name}: {color}" for name, color in names.items())
+        if names else "preserve visible parts"
+    )
+    return _start_mask_chat(project, snap, message, retry, reference_image=reference,
+                            edited_mask=mask, edited_mask_context=context)
 
 
 @app.get("/api/projects/{project_id}/mask-candidate/{index}")
@@ -1115,229 +1146,6 @@ def retry_parts(project_id: str, req: RetryRequest):
         target=_run_completion, args=(project, target["name"], names)
     ).start()
     return {"status": "running", "part_names": names}
-
-
-# ---------------- 超级补全（独立建模） ----------------
-
-
-def _run_super_completion(project: Project, snap: dict, names: list[str], image, view_source: str,
-                          remaining=(), *, original_image: Path | None = None, prompt: str = "") -> None:
-    jobs = [(names, image), *remaining]
-    finished = []
-    try:
-        target = _active_round(snap)
-        reference = _active_result(snap)
-        labels = _part_labels(target)
-        manifest_path = project.workdir / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        report = _progress(project)
-        for index, (members, mask) in enumerate(jobs):
-            label = " + ".join(dict.fromkeys(labels.get(name, name) for name in members))
-
-            def progress(stage, pct, message):
-                report(stage, int((index * 100 + min(pct, 99)) / len(jobs)), f"{index + 1}/{len(jobs)} · {label} · {message}")
-
-            progress("super_complete", 0, "准备生成")
-            source_options = {}
-            if original_image is not None:
-                def review(result_id):
-                    _wait_for_super_reference(project, result_id, label, index, len(jobs))
-                source_options = {"original_image": original_image, "prompt": f"当前部件标签：{label}。{prompt}",
-                                  "review_reference": review}
-            result = generate_part_model(project.workdir, mask, snap.get("generation") or {}, progress,
-                                         view_source=view_source, snapshot=snap, part_names=members,
-                                         cancel_check=project.cancel_requested, **source_options)
-            result.update(round_name=target["name"], part_names=members, label=label,
-                          alignment_reference={"glb": reference.get("assembled_glb") or target["viewer_glb"],
-                                               "replacement_sources": reference.get("replacement_sources", {})})
-            result.update(apply_part_model(project.workdir, snap, result, persist=False))
-            with project._lock:
-                if project.cancel_requested():
-                    raise PipelineCancelled("已停止")
-                manifest.setdefault("super_completions", []).append(result)
-                manifest["credits"] = float(manifest.get("credits", 0)) + result["credits"]
-                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-                finished.append(result["id"])
-
-                def save(data):
-                    data.setdefault("super_completions", []).append(result)
-                    data.update(super_batch_results=list(finished),
-                                credits=float(data.get("credits", 0)) + result["credits"])
-
-                project.mutate(save)
-        project.finish_task(lambda data: data.update(
-            status="success", stage="completed", progress=100,
-            message=f"超级补全已生成，共 {len(finished)} 个结果", error=None,
-        ))
-    except Exception as exc:
-        if not finished:
-            _fail(project, exc)
-        else:
-            project.finish_task(lambda data: data.update(
-                status="success", stage="completed",
-                message=f"已生成 {len(finished)}/{len(jobs)} 个结果，后续任务中断",
-                error=config.tripo_session().redact(f"{type(exc).__name__}: {exc}"),
-            ))
-
-
-def _wait_for_super_reference(project: Project, result_id: str, label: str, index: int, count: int) -> None:
-    with project._lock:
-        if project.cancel_requested():
-            raise PipelineCancelled("已停止")
-        project.update(stage="super_reference", progress=int((index * 100 + 44) / count),
-                       message=f"{index + 1}/{count} · {label} · 等待确认四视图",
-                       super_reference={"id": result_id, "label": label, "approved": False})
-    deadline = time.monotonic() + 30 * 60
-    try:
-        while time.monotonic() < deadline:
-            with project._lock:
-                if project.cancel_requested():
-                    raise PipelineCancelled("已停止")
-                if project.data["super_reference"]["approved"]:
-                    return
-            time.sleep(0.35)
-        raise TimeoutError("等待确认参考图超时")
-    finally:
-        project.update(super_reference=None)
-
-
-@app.post("/api/projects/{project_id}/super-complete", status_code=202)
-def super_complete_project(project_id: str, req: SuperCompleteRequest):
-    if not SUPER_COMPLETION_ENABLED:
-        raise HTTPException(409, "超级补全暂时停用")
-    _check_key()
-    view_source = req.view_source
-    project = _project(project_id)
-    original_image = None
-    prompt = req.prompt.strip()
-    if view_source == "original":
-        if not prompt:
-            raise HTTPException(422, "请填写部件补全提示词")
-        original_image = next((project.workdir / f"input{suffix}" for suffix in ALLOWED_IMAGE_SUFFIXES
-                               if (project.workdir / f"input{suffix}").is_file()), None)
-        if original_image is None:
-            raise HTTPException(422, "当前项目未保存原始上传图，请选择其他建模来源")
-    # Reserve the project before dispatch, so double clicks cannot submit twice.
-    with project._lock:
-        snap = project.snapshot()
-        target = _active_round(snap)
-        if (snap["status"] == "running" or req.round_name != target["name"]
-                or req.revision_name != snap.get("active_revision")):
-            raise HTTPException(409, "模型正在更新，请重新选择部件")
-        groups = {g["name"]: g["part_names"] for g in target.get("part_merges", [])}
-        grouped = {name for members in groups.values() for name in members}
-        known = {part["name"] for part in _active_result(snap).get("parts", [])}
-        visible = (known - grouped) | {name for name, members in groups.items() if known.intersection(members)}
-        selections = list(dict.fromkeys(req.part_names))
-        if not selections or not set(selections).issubset(visible):
-            raise HTTPException(422, "请选择当前模型中的部件或合并组")
-        origins = _active_result(snap).get("replacement_sources", {})
-        jobs = []
-        covered = set()
-        try:
-            for selection in selections:
-                names = list(dict.fromkeys(member for name in groups.get(selection, [selection])
-                                          for member in origins.get(name, [name])))
-                if covered.intersection(names):
-                    raise ValueError("所选标签包含重复的原始部件，请调整选择")
-                covered.update(names)
-                image = extract_part_mask(target, names) if view_source in {"ai", "direct", "original"} else None
-                jobs.append((names, image))
-        except (ValueError, OSError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-        project.update(status="running", stage="super_complete", progress=0,
-                       message="准备多视图 Mask 并生成独立模型", error=None, super_batch_results=[])
-    names, image = jobs[0]
-    args = (project, snap, names, image, view_source)
-    if len(jobs) > 1:
-        args += (jobs[1:],)
-    kwargs = {"original_image": original_image, "prompt": prompt} if original_image is not None else {}
-    job_thread(target=_run_super_completion, args=args, kwargs=kwargs).start()
-    return {"status": "running"}
-
-
-@app.get("/api/projects/{project_id}/super-reference/{reference_id}")
-def super_reference_image(project_id: str, reference_id: str):
-    project = _project(project_id)
-    review = project.snapshot().get("super_reference")
-    if not re.fullmatch(r"[0-9a-f]{32}", reference_id) or not review or review["id"] != reference_id:
-        raise HTTPException(404, "当前没有这张待确认的参考图")
-    return FileResponse(project.workdir / "super_completions" / reference_id / "input.png", media_type="image/png")
-
-
-@app.post("/api/projects/{project_id}/super-reference/{reference_id}/approve")
-def approve_super_reference(project_id: str, reference_id: str):
-    project = _project(project_id)
-    with project._lock:
-        snap = project.snapshot()
-        review = snap.get("super_reference")
-        if (snap["status"] != "running" or snap.get("cancel_requested")
-                or not review or review["id"] != reference_id):
-            raise HTTPException(409, "此参考图已结束确认")
-        project.update(super_reference={**review, "approved": True}, message="参考图已确认，准备生成多视图")
-    return {"ok": True}
-
-
-def _apply_super_result(project: Project, result: dict, placement: dict | None = None) -> dict:
-    with project._lock:
-        placement = placement or SuperPlacementRequest().model_dump(mode="json")
-        snap = project.snapshot()
-        current = _active_result(snap)
-        if (current.get("super_result_id") == result["id"]
-                and current.get("alignment", {}).get("placement") == placement):
-            return snap
-        revision = apply_part_model(project.workdir, snap, result, placement=placement)
-
-        def save(data):
-            _active_round(data).setdefault("revisions", []).append(revision)
-            data.update(active_revision=revision["name"], status="success", stage="completed",
-                        progress=100, message="超级补全已替换到场景", error=None)
-
-        return project.mutate(save)
-
-
-@app.post("/api/projects/{project_id}/super-completions/{result_id}/apply")
-def apply_super_result(project_id: str, result_id: str, req: SuperPlacementRequest | None = None):
-    if not SUPER_COMPLETION_ENABLED:
-        raise HTTPException(409, "超级补全暂时停用")
-    project = _project(project_id)
-    with project._lock:
-        snap = project.snapshot()
-        if snap["status"] == "running":
-            raise HTTPException(409, "有任务正在运行，请稍候")
-        result = next((r for r in snap.get("super_completions", []) if r["id"] == result_id), None)
-        if result is None:
-            raise HTTPException(404, "超级补全结果不存在")
-        try:
-            return _apply_super_result(project, result, (req or SuperPlacementRequest()).model_dump(mode="json"))
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-
-
-@app.get("/api/projects/{project_id}/super-completions/{result_id}/{artifact}")
-def super_completion_artifact(project_id: str, result_id: str, artifact: str, placement: str | None = None):
-    project = _project(project_id)
-    snap = project.snapshot()
-    results = snap.get("super_completions", [])
-    result = next((item for item in results if item["id"] == result_id), None)
-    if artifact in {"scene", "placed"} and result:
-        try:
-            values = (SuperPlacementRequest.model_validate_json(placement) if placement else SuperPlacementRequest()).model_dump(mode="json")
-            with project._lock:
-                preview = apply_part_model(project.workdir, project.snapshot(), result, persist=False,
-                                           placement=values, include_others=artifact == "scene")
-                content = Path(preview["preview_glb"]).read_bytes()
-            return Response(content, media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
-        except (ValueError, ValidationError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-    key = {"image": "input_image", "model": "model_glb", "scene": "preview_glb",
-           "comparison": "comparison_image", "comparison-source": "comparison_source_image",
-           "comparison-report": "comparison_json", "crop": "crop_json"}.get(artifact)
-    path = (result or {}).get(key) if key else (result or {}).get("view_images", {}).get(artifact)
-    if not path or not Path(path).is_file():
-        raise HTTPException(404, "超级补全产物不存在")
-    suffix, media = ("glb", "model/gltf-binary") if artifact in {"model", "scene"} else ("json", "application/json") if artifact in {"crop", "comparison-report"} else ("png", "image/png")
-    return FileResponse(path, media_type=media, filename=f"super_{result_id[:8]}_{artifact}.{suffix}")
 
 
 # ---------------- 智能 UV ----------------

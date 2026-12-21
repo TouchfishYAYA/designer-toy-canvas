@@ -11,6 +11,9 @@ function validKey(value: unknown): value is string {
   return typeof value === "string" && /^[!-~]{1,512}$/.test(value) && !value.includes(",");
 }
 
+try { sessionStorage.removeItem(storageName("workbench.openai.session")); }
+catch { /* Storage may be unavailable; no OpenAI credential is used. */ }
+
 try {
   const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? "null");
   for (const region of ["cn", "intl"] as const) {

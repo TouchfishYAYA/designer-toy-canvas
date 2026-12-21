@@ -124,6 +124,31 @@ def _image_content(image: str | Path | bytes) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"}}
 
 
+def _combined_mask_reference(reference: str | Path, edited_mask: Path | bytes) -> bytes:
+    """Pack the reference and edited Mask into one image for Tripo chat."""
+    def panel(source: str | Path | bytes) -> Image.Image:
+        data = BytesIO(source) if isinstance(source, bytes) else Path(source)
+        with Image.open(data) as original:
+            if original.width * original.height > 36_000_000:
+                raise TripoError("视觉分析图片超过 3600 万像素")
+            original.draft("RGB", (768, 768))
+            image = ImageOps.exif_transpose(original)
+            image.thumbnail((768, 768), Image.Resampling.LANCZOS)
+            rgba = image.convert("RGBA")
+            white = Image.new("RGB", rgba.size, "white")
+            white.paste(rgba, mask=rgba.getchannel("A"))
+            return white
+
+    combined = Image.new("RGB", (1536, 768), "white")
+    for index, source in enumerate((reference, edited_mask)):
+        picture = panel(source)
+        combined.paste(picture, (index * 768 + (768 - picture.width) // 2,
+                                 (768 - picture.height) // 2))
+    output = BytesIO()
+    combined.save(output, "PNG")
+    return output.getvalue()
+
+
 def generate_segment_labels(
     image_path: str | Path,
     *,
@@ -134,16 +159,21 @@ def generate_segment_labels(
     edited_mask: Path | bytes | None = None,
 ) -> str:
     """通过当前站点的 Tripo 视觉对话接口生成标签。"""
+    single_tripo_image = edited_mask is not None and bool(config.tripo_session().key)
+    user_text = _user_text(
+        granularity, requests or [], previous_labels, edited_mask_context,
+        edited_mask is not None and not single_tripo_image,
+    )
+    if single_tripo_image:
+        user_text += "\nThe single image shows the original reference on the left and the current edited Mask on the right."
     content = [
         {
             "type": "text",
-            "text": _user_text(
-                granularity, requests or [], previous_labels, edited_mask_context, edited_mask is not None
-            ),
+            "text": user_text,
         },
-        _image_content(image_path),
+        _image_content(_combined_mask_reference(image_path, edited_mask) if single_tripo_image else image_path),
     ]
-    if edited_mask is not None:
+    if edited_mask is not None and not single_tripo_image:
         content.append(_image_content(edited_mask))
     payload = {
         "messages": [
@@ -159,7 +189,7 @@ def generate_segment_labels(
 
 
 def chat_completion(payload: dict) -> str:
-    """Workflow, canvas, Mask and pose analysis share the same verified Tripo site."""
+    """Use the request's Tripo account for chat."""
     session = config.tripo_session()
     if not session.key or config.TRIPO_MOCK:
         raise TripoError("请在「连接设置」中验证 Tripo API Key，并关闭演示模式")
@@ -187,6 +217,8 @@ def chat_completion(payload: dict) -> str:
             403: "请检查账号的对话接口权限",
             404: "请检查站点是否支持配置的对话模型",
             429: "请求过于频繁，请稍后重试",
+            502: "Tripo 对话服务暂时不可用；当前 Mask 未改变，可稍后点重试",
+            503: "Tripo 对话服务暂时不可用；当前 Mask 未改变，可稍后点重试",
             504: "对话超时，请精简指令后重试",
         }.get(response.status_code, "请稍后重试")
         raise TripoError(f"Tripo 对话 HTTP {response.status_code}，{explanation}")

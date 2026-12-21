@@ -84,14 +84,7 @@ export interface MaskChat {
   credits?: number;
 }
 
-export type SuperViewSource = "ai" | "model" | "direct" | "original";
-export type SuperReference = { id: string; label: string; approved: boolean };
-
 export interface ProjectSnapshot {
-  super_reference?: SuperReference | null;
-  super_batch_results?: string[];
-  super_completions?: { id: string; label: string; round_name: string; part_names: string[]; view_source?: SuperViewSource;
-    comparison?: { iou: number }; comparison_error?: string; crop_json?: string | null }[];
   id: string;
   name: string;
   status: "running" | "success" | "failed" | "cancelled";
@@ -120,6 +113,7 @@ export interface RepairRun {
   part_labels: Record<string, string>;
   error?: string;
   applied_revision?: string;
+  workflow_revision?: string;
   manual_review?: {part_names: string[]; status: string; assembly_status: string};
   report?: {
     status: string; candidate: boolean; reference: boolean; reference_error?: string; reference_driven?: boolean;
@@ -149,6 +143,12 @@ export function repairAction(id: string, run: string, action: "resume" | "apply"
 export function adoptRepair(id: string, run: string, parts: string[]): Promise<ProjectSnapshot> {
   return tripoRequest(`${apiRoot}/projects/${id}/repairs/${run}/adopt`, {method: "POST", headers: {"Content-Type":"application/json"},
     body: JSON.stringify({part_names: parts, accept_unchecked: true})});
+}
+
+export function selectWorkflowRepair(id: string, run: string, parts: string[]): Promise<ProjectSnapshot> {
+  return tripoRequest(`${apiRoot}/projects/${id}/repairs/${run}/workflow-selection`, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({part_names: parts}),
+  });
 }
 
 export interface Settings {
@@ -243,33 +243,6 @@ export async function retryParts(projectId: string, partNames: string[]): Promis
     body: JSON.stringify({ part_names: partNames }),
   });
 }
-
-export async function superComplete(project: ProjectSnapshot, partNames: string[], viewSource: SuperViewSource = "ai", prompt = ""): Promise<void> {
-  await tripoRequest(`${apiRoot}/projects/${project.id}/super-complete`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ part_names: partNames, round_name: project.active_round, revision_name: project.active_revision, view_source: viewSource, prompt }),
-  });
-}
-
-export const superReferenceUrl = (project: string, reference: string): string =>
-  `${apiRoot}/projects/${project}/super-reference/${reference}`;
-
-export const approveSuperReference = (project: string, reference: string): Promise<{ ok: boolean }> =>
-  request(`${superReferenceUrl(project, reference)}/approve`, { method: "POST" });
-
-export interface SuperPlacement {
-  offset: [number, number, number];
-  rotation: [number, number, number];
-  scale: number;
-}
-
-export const superArtifactUrl = (projectId: string, resultId: string, artifact: "image" | "model" | "scene" | "placed" | "comparison" | "comparison-source" | "comparison-report" | "crop", placement?: SuperPlacement): string =>
-  `${apiRoot}/projects/${projectId}/super-completions/${resultId}/${artifact}${placement ? `?placement=${encodeURIComponent(JSON.stringify(placement))}` : ""}`;
-
-export const applySuperResult = (projectId: string, resultId: string, placement: SuperPlacement): Promise<ProjectSnapshot> =>
-  request(`${apiRoot}/projects/${projectId}/super-completions/${resultId}/apply`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(placement),
-  });
 
 export function mergeParts(
   project: ProjectSnapshot, partNames: string[],
@@ -451,6 +424,16 @@ export async function maskChat(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, retry }),
   });
+}
+
+/** 继续图像 Mask 节点的对话，参考当前（可能已本地合并）的 Mask。 */
+export async function maskChatImage(projectId: string, mask: File, labels: Record<string, string>, message: string, retry = false): Promise<void> {
+  const body = new FormData();
+  body.append("image", mask);
+  body.append("labels", JSON.stringify(labels));
+  body.append("message", message);
+  body.append("retry", String(retry));
+  await tripoRequest(`${apiRoot}/projects/${projectId}/mask-chat-image`, { method: "POST", body });
 }
 
 /** 用最新 Mask 候选作 ref_image 重新分割当前基模。 */

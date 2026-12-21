@@ -76,6 +76,30 @@ def repair_part(source):
                        "status": "needs_attention" if issues else "checked"}
 
 
+def reference_prompt(descriptors):
+    """Keep the image generation prompt within Tripo's 1800-character limit.
+
+    Full mesh measurements are sent to the geometry planner separately.
+    """
+    prompt = ("Use case: precise-object-edit. This is a 3D toy completion reference sheet. "
+        "The first panel is the ORIGINAL WHOLE P2 MODEL: preserve it exactly as the identity and pose reference. "
+        "Other panels show the actual separated parts in three orthographic views each. "
+        "Keep every panel, label, camera, scale, position, existing surface, face, hairstyle and hand pose unchanged. "
+        "Complete only missing back/internal regions so each part forms a coherent solid. "
+        "Use original teal for existing surfaces, GOLD for newly completed regions. "
+        "Head: round missing cranium; hair: internal surface; sleeves/hands: close cut ends following sections; "
+        "phone: retain original size and pose; clothes/cushion: fill hidden openings without new decoration. "
+        "Never insert the whole body into an isolated part panel or join left and right hands. "
+        "This image will guide local geometry reconstruction, not be regenerated through Tripo. "
+        "Part roles: ")
+    for descriptor in descriptors:
+        role = f"{descriptor['name']}: {descriptor['label'][:80]}; "
+        if len((prompt + role).encode('utf-8')) > 1600:
+            break
+        prompt += role
+    return prompt.rstrip(' ;')
+
+
 def run_repair(source, directory, progress=lambda *args: None, cancelled=lambda: False, reference=None,
                *, planner=None, labels=None, baseline=None):
     directory = Path(directory)
@@ -101,17 +125,7 @@ def run_repair(source, directory, progress=lambda *args: None, cancelled=lambda:
             sheet, cameras = completion_sheet(parts, descriptors, baseline_mesh)
             sheet.save(sheet_path)
             save_json(directory/'reference_cameras.json', cameras)
-        prompt = ("Use case: precise-object-edit. This is a 3D toy completion reference sheet. "
-            "The first panel is the ORIGINAL WHOLE P2 MODEL: preserve it exactly as the identity and pose reference. "
-            "Other panels show the actual separated parts in three orthographic views each. "
-            "Keep every panel, label, camera, scale, position, existing surface, face, hairstyle and hand pose unchanged. "
-            "Complete only missing back/internal regions so each part forms a coherent solid. "
-            "Use original teal for existing surfaces, GOLD for newly completed regions. "
-            "Head: round missing cranium; hair: internal surface; sleeves/hands: close cut ends following sections; "
-            "phone: retain original size and pose; clothes/cushion: fill hidden openings without new decoration. "
-            "Never insert the whole body into an isolated part panel or join left and right hands. "
-            "This image will guide local geometry reconstruction, not be regenerated through Tripo. "
-            "Part roles and measured openings: " + json.dumps(descriptors, ensure_ascii=False))
+        prompt = reference_prompt(descriptors)
         (directory/'reference_prompt.txt').write_text(prompt, encoding='utf-8')
         if not (directory/'reference.png').exists():
             progress('repair', 6, '第 3 步：生成保留原造型的多视图补全参考')

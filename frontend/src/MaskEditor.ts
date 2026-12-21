@@ -5,9 +5,11 @@ const FALLBACK_COLORS = new Set(STANDARD.slice(0, 6));
 export class MaskEditor {
   readonly root = document.createElement("div");
   private readonly canvas = document.createElement("canvas");
+  private readonly shade = document.createElement("canvas");
   private readonly colors = document.createElement("div");
   private readonly selectionBox = document.createElement("div");
   private readonly merge = document.createElement("button");
+  readonly chat = document.createElement("button");
   private readonly name = document.createElement("input");
   private readonly status = document.createElement("p");
   private readonly selected = new Set<number>();
@@ -20,8 +22,14 @@ export class MaskEditor {
     viewport.className = "mask-editor-view";
     this.selectionBox.className = "workflow-marquee";
     this.selectionBox.hidden = true;
-    this.canvas.setAttribute("aria-label", "Mask 色块，可拖动框选");
-    viewport.append(this.canvas, this.selectionBox);
+    this.canvas.tabIndex = 0;
+    this.canvas.setAttribute("aria-label", "Mask 色块：点击单选，按住 Ctrl 或 Command 点击或框选多选，Escape 清空");
+    this.shade.className = "mask-editor-shade";
+    this.shade.setAttribute("aria-hidden", "true");
+    viewport.append(this.canvas, this.shade, this.selectionBox);
+    const hint = document.createElement("p");
+    hint.className = "mask-editor-hint";
+    hint.textContent = "点击单选 · 按住 Ctrl（Windows）/ Command（Mac）点击或框选多选";
     const tools = document.createElement("div");
     tools.className = "mask-editor-tools";
     this.name.placeholder = "合并后的标签（可选）";
@@ -30,9 +38,12 @@ export class MaskEditor {
     this.merge.className = "workflow-button workflow-primary";
     this.merge.textContent = "合并所选颜色";
     this.merge.disabled = true;
+    this.chat.type = "button";
+    this.chat.className = "workflow-button";
+    this.chat.textContent = "对话修改 Mask";
     this.status.setAttribute("role", "status");
-    tools.append(this.colors, this.name, this.merge, this.status);
-    this.root.append(viewport, tools);
+    tools.append(this.colors, this.name, this.merge, this.chat, this.status);
+    this.root.append(viewport, hint, tools);
   }
 
   async load(file: File, labels: Record<string, string> = {}, save: (file: File, labels: Record<string, string>) => void, current: () => boolean): Promise<void> {
@@ -40,6 +51,8 @@ export class MaskEditor {
     if (!current()) { bitmap.close(); return; }
     this.canvas.width = bitmap.width;
     this.canvas.height = bitmap.height;
+    this.shade.width = bitmap.width;
+    this.shade.height = bitmap.height;
     const ctx = this.canvas.getContext("2d", { willReadFrequently: true })!;
     ctx.drawImage(bitmap, 0, 0);
     bitmap.close();
@@ -74,14 +87,33 @@ export class MaskEditor {
     this.selected.clear();
     this.name.value = "";
     this.colors.replaceChildren();
+    const shadeContext = this.shade.getContext("2d")!;
+    const shadePixels = shadeContext.createImageData(width, height);
+    const drawSelection = () => {
+      if (!this.selected.size) {
+        shadeContext.clearRect(0, 0, width, height);
+        return;
+      }
+      const pixels = shadePixels.data;
+      for (let i = 0; i < classes.length; i++) {
+        pixels[i * 4 + 3] = this.selected.has(classes[i]) ? 0 : 170;
+      }
+      shadeContext.putImageData(shadePixels, 0, 0);
+    };
     const sync = () => {
       this.merge.disabled = this.busy || this.selected.size < 2;
       this.status.textContent = this.selected.size ? `已选 ${this.selected.size} 类：${[...this.selected].map(display).join("、")}` :
-        "点击或拖动框选色块，也可以点击标签。合并会作用于整张图中的所选颜色。";
+        "拖动可框选。合并会作用于整张图中的所选颜色。";
       for (const chip of this.colors.querySelectorAll("button")) chip.setAttribute("aria-pressed", String(this.selected.has(Number(chip.dataset.index))));
+      drawSelection();
     };
-    const toggle = (index: number) => {
-      if (!this.selected.delete(index)) this.selected.add(index);
+    const choose = (index: number, additive: boolean) => {
+      if (additive) {
+        if (!this.selected.delete(index)) this.selected.add(index);
+      } else {
+        this.selected.clear();
+        if (selectable.has(index)) this.selected.add(index);
+      }
       sync();
     };
     for (const index of active) {
@@ -92,7 +124,7 @@ export class MaskEditor {
       const swatch = document.createElement("span");
       swatch.style.backgroundColor = palette[index].color;
       chip.append(swatch, display(index));
-      chip.onclick = () => toggle(index);
+      chip.onclick = (event) => choose(index, event.ctrlKey || event.metaKey);
       this.colors.append(chip);
     }
     const point = (event: PointerEvent) => {
@@ -101,8 +133,11 @@ export class MaskEditor {
         Math.max(0, Math.min(r.height - 0.01, event.clientY - r.top))];
     };
     this.canvas.onpointerdown = (event) => {
-      if (event.button !== 0 || this.busy) return;
+      if (!event.isPrimary || event.button !== 0 || this.busy) return;
+      event.preventDefault();
+      this.canvas.focus();
       const start = point(event);
+      const additive = event.ctrlKey || event.metaKey;
       this.canvas.setPointerCapture(event.pointerId);
       this.canvas.onpointermove = (move) => {
         const end = point(move);
@@ -117,10 +152,11 @@ export class MaskEditor {
         const b = [Math.floor(end[0] * width / scale.width), Math.floor(end[1] * height / scale.height)];
         if (Math.hypot(start[0] - end[0], start[1] - end[1]) < 5) {
           const index = classes[b[1] * width + b[0]];
-          if (selectable.has(index)) toggle(index);
+          if (selectable.has(index)) choose(index, additive);
+          else if (!additive) { this.selected.clear(); sync(); }
           return;
         }
-        if (!up.shiftKey) this.selected.clear();
+        if (!additive) this.selected.clear();
         const votes = new Uint32Array(palette.length);
         for (let y = Math.min(a[1], b[1]); y <= Math.max(a[1], b[1]); y++) {
           for (let x = Math.min(a[0], b[0]); x <= Math.max(a[0], b[0]); x++) {
@@ -135,6 +171,12 @@ export class MaskEditor {
         this.selectionBox.hidden = true;
         this.canvas.onpointermove = this.canvas.onpointerup = null;
       };
+    };
+    this.canvas.onkeydown = (event) => {
+      if (event.key === "Escape") {
+        this.selected.clear();
+        sync();
+      }
     };
     this.merge.onclick = () => {
       if (this.busy || this.selected.size < 2 || !current()) return;

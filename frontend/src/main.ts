@@ -15,9 +15,6 @@ import {
   resegmentProject,
   retryParts,
   saveDovetail,
-  superComplete,
-  applySuperResult,
-  superArtifactUrl,
   segmentWithMask,
   subscribeProject,
   smartUvProject,
@@ -636,7 +633,7 @@ async function renderState(snap: ProjectSnapshot): Promise<void> {
   const activeModelKey = `${snap.id}:${modelKey}`;
   const key = `${activeModelKey}:${JSON.stringify(round?.part_merges ?? [])}`;
   if (key !== loadedKey && projectId) {
-    const preserveView = activeModelKey === mergesKey || (["super", "dovetail"].includes(revision?.completion_mode ?? "") && mergesKey?.startsWith(`${snap.id}:`) === true);
+    const preserveView = activeModelKey === mergesKey || (revision?.completion_mode === "dovetail" && mergesKey?.startsWith(`${snap.id}:`) === true);
     loadedKey = key;
     mergesKey = activeModelKey;
     viewer.select(null);
@@ -1294,6 +1291,7 @@ const settingsClear = $<HTMLButtonElement>("settings-clear");
 const selectedRegion = (): TripoRegion => regionInput.value === "intl" ? "intl" : "cn";
 let verification: AbortController | undefined;
 let mockMode = false;
+let tripoChatModel = "";
 
 function updateRegionFields(): void {
   const region = selectedRegion();
@@ -1324,8 +1322,9 @@ async function refreshSettings(): Promise<void> {
   try {
     const settings = await getSettings();
     mockMode = settings.mock;
+    tripoChatModel = settings.chat_model;
     $("chat-model-row").hidden = mockMode || !settings.chat_model;
-    $("chat-model").textContent = settings.chat_model === "gpt-6-astra" ? "GPT-6 Astra" : settings.chat_model;
+    updateChatModel();
     updateConnection();
   } catch {
     $("chat-model-row").hidden = true;
@@ -1387,6 +1386,11 @@ async function connectTripo() {
 }
 keyInput.addEventListener("keydown", e => { if (e.key === "Enter") void connectTripo(); });
 settingsSave.addEventListener("click", () => void connectTripo());
+
+function updateChatModel(): void {
+  $("chat-model").textContent = tripoChatModel === "gpt-6-astra" ? "Tripo · GPT-6 Astra" : `Tripo · ${tripoChatModel}`;
+}
+updateChatModel();
 
 // ---------------- 启动 ----------------
 

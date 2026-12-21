@@ -1,11 +1,12 @@
 import { storageName } from "./workspace";
 import "./workflow.css";
 import {
-  approveSuperReference, cancelProject, getProject, modelUrl, planWorkflow, readProjectImage, recentProjects, superReferenceUrl,
-  type SuperReference, type TaskRecord, type WorkflowPlan,
+  cancelProject, getProject, modelUrl, planWorkflow, readProjectImage, recentProjects,
+  type TaskRecord, type WorkflowPlan,
 } from "./api";
 import { NodePreview } from "./NodePreview";
-import { SUPER_COMPLETION_NODE_KINDS } from "./workflowNodes";
+import { REMOVED_NODE_KINDS } from "./workflowNodes";
+import { RepairPanel } from "./RepairPanel";
 import { createImageField } from "./WorkflowImageField";
 import { openPoseDialog } from "./PoseDialog";
 import { rigField, runPoseCard } from "./workflowPose";
@@ -80,6 +81,7 @@ export class WorkflowCanvas {
   private readonly layer = element("div", "workflow-nodes");
   private readonly inspector = element("aside", "workflow-inspector");
   private readonly preview = new NodePreview();
+  private readonly repairPanel = new RepairPanel(snap => this.repairChanged(snap), true);
   private readonly inspectorHome = element("div", "workflow-inspector-home");
   private readonly status = element("p", "workflow-status");
   private readonly runButton: HTMLButtonElement;
@@ -99,7 +101,7 @@ export class WorkflowCanvas {
     this.graph = this.restore() ?? initialGraph(project);
     for (const node of this.graph.nodes) {
       const output = this.graph.results?.[node.id];
-      if (output && output.port === definitions[node.kind].output && /^[a-f0-9]{32}$/i.test(output.project)) {
+      if (output && (output.port === definitions[node.kind].output || node.kind === "repair" && output.port === "repair") && /^[a-f0-9]{32}$/i.test(output.project)) {
         this.outputs.set(node.id, output);
         this.states.set(node.id, { phase: "success", message: "已完成" });
       }
@@ -112,7 +114,7 @@ export class WorkflowCanvas {
       if (!this.runs.size) void this.run();
       else for (const run of this.runs) run.controller.abort();
     }, "workflow-button workflow-primary");
-    toolbar.append(brand, button("连接设置", () => host.openSettings()), button("画布 Agent", () => this.openAgent()),
+    toolbar.append(brand, button("Tripo 设置", () => host.openSettings()), button("画布 Agent", () => this.openAgent()),
       button("任务记录", () => void this.openHistory()), this.runButton, button("打开 3D 工作台", () => host.showProject()));
     this.status.setAttribute("role", "status");
     this.status.textContent = "拖动画布空白处框选。右键卡片或选区可排列或删除，拖动手柄可一起移动。";
@@ -215,7 +217,7 @@ export class WorkflowCanvas {
       proposed = undefined;
       operations.replaceChildren();
       result.textContent = "正在读取节点和连线，生成方案…";
-      const catalog = Object.fromEntries(Object.entries(definitions).filter(([id]) => id !== "poseLegacy" && !SUPER_COMPLETION_NODE_KINDS.has(id as NodeKind)).map(([id, def]) => [id, {
+      const catalog = Object.fromEntries(Object.entries(definitions).filter(([id]) => id !== "poseLegacy" && !REMOVED_NODE_KINDS.has(id)).map(([id, def]) => [id, {
         title: def.title, input: def.input, slots: def.slots, additional_inputs: def.additionalInputs, output: def.output,
         fields: Object.fromEntries((def.fields ?? []).filter(field => field.type !== "file").map(field => [field.key, field.options ?? null])),
       }]));
@@ -274,7 +276,7 @@ export class WorkflowCanvas {
     };
     for (const op of plan.operations) {
       if (op.action === "add") {
-        if (refs.has(op.id) || !Object.hasOwn(definitions, op.kind) || SUPER_COMPLETION_NODE_KINDS.has(op.kind as NodeKind)) throw new Error("方案含有重复、未知或已停用节点");
+        if (refs.has(op.id) || !Object.hasOwn(definitions, op.kind) || REMOVED_NODE_KINDS.has(op.kind)) throw new Error("方案含有重复、未知或已停用节点");
         let position: { x: number; y: number } | undefined;
         for (let y = 35; y < HEIGHT - 140 && !position; y += 150) {
           for (let x = 22; x < WIDTH - NODE_WIDTH - 18; x += 250) {
@@ -291,11 +293,11 @@ export class WorkflowCanvas {
         refs.set(op.id, node);
       } else if (op.action === "configure") {
         const node = refs.get(op.id);
-        if (!node || SUPER_COMPLETION_NODE_KINDS.has(node.kind)) throw new Error("方案引用了不存在或已停用的节点");
+        if (!node || REMOVED_NODE_KINDS.has(node.kind)) throw new Error("方案引用了不存在或已停用的节点");
         setValues(node, op.values);
       } else {
         const source = refs.get(op.source), target = refs.get(op.target);
-        if (!source || !target || SUPER_COMPLETION_NODE_KINDS.has(source.kind) || SUPER_COMPLETION_NODE_KINDS.has(target.kind)) throw new Error("方案引用了不存在或已停用的节点");
+        if (!source || !target || REMOVED_NODE_KINDS.has(source.kind) || REMOVED_NODE_KINDS.has(target.kind)) throw new Error("方案引用了不存在或已停用的节点");
         if (!connectEdge(edges, source, target, op.slot)) continue;
         changed.add(target.id);
       }
@@ -315,8 +317,17 @@ export class WorkflowCanvas {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return null;
       const graph = JSON.parse(raw) as Graph;
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) ||
-          graph.nodes.some((node) => !Object.hasOwn(definitions, node.kind) || !Number.isFinite(node.x) ||
+      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return null;
+      const removed = new Set(graph.nodes.filter(node => REMOVED_NODE_KINDS.has(node.kind)).map(node => node.id));
+      const affected = new Set(removed);
+      for (const id of affected) for (const edge of graph.edges) if (edge.source === id) affected.add(edge.target);
+      graph.nodes = graph.nodes.filter(node => !removed.has(node.id));
+      graph.edges = graph.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target));
+      for (const id of affected) {
+        delete graph.pending?.[id];
+        delete graph.results?.[id];
+      }
+      if (graph.nodes.some((node) => !Object.hasOwn(definitions, node.kind) || !Number.isFinite(node.x) ||
           !Number.isFinite(node.y) || !node.values)) return null;
       for (const node of graph.nodes) {
         // Existing one-card editors keep their IDs, PNG connections and IndexedDB drafts.
@@ -348,6 +359,24 @@ export class WorkflowCanvas {
     } catch {
       this.status.textContent = "浏览器未能保存工作流，当前页面仍可继续使用。";
     }
+  }
+
+  private repairChanged(snap: Awaited<ReturnType<typeof getProject>>): void {
+    const node = this.graph.nodes.find(item => item.kind === "repair" && this.outputs.get(item.id)?.project === snap.id);
+    if (!node) return;
+    const run = snap.repair_runs?.find(item => item.id === snap.active_repair);
+    if (!run) return;
+    if (run.applied_revision && run.applied_revision === snap.active_revision) {
+      for (const edge of this.graph.edges) if (edge.source === node.id) this.invalidate(edge.target);
+      this.outputs.set(node.id, { port: "model", project: snap.id });
+      this.states.set(node.id, { phase: "success", message: "所选候选已输出" });
+      this.status.textContent = "所选修复候选已送往下游节点。";
+    } else {
+      this.outputs.set(node.id, { port: "repair", project: snap.id, run: run.id });
+      this.states.set(node.id, { phase: "success", message: "请选择修复候选" });
+    }
+    this.save();
+    this.render();
   }
 
   private find(id: string | null): WorkflowNode | undefined {
@@ -480,7 +509,7 @@ export class WorkflowCanvas {
     this.palette.append(element("h2", "", "节点库"),
       button("＋ 添加姿态流程", () => this.addPoseFlow(), "workflow-button workflow-pose-add"));
     for (const [key, definition] of Object.entries(definitions)) {
-      if (key === "poseLegacy" || SUPER_COMPLETION_NODE_KINDS.has(key as NodeKind)) continue;
+      if (key === "poseLegacy" || REMOVED_NODE_KINDS.has(key)) continue;
       const kind = key as NodeKind;
       let group = groups.get(definition.group);
       if (!group) {
@@ -518,7 +547,7 @@ export class WorkflowCanvas {
   }
 
   private addNode(kind: NodeKind): void {
-    if (SUPER_COMPLETION_NODE_KINDS.has(kind)) return;
+    if (REMOVED_NODE_KINDS.has(kind)) return;
     const shift = (this.graph.nodes.length % 7) * 24;
     const x = Math.min(WIDTH - NODE_WIDTH - 20, this.stage.scrollLeft + 60 + shift);
     const y = Math.min(HEIGHT - 150, this.stage.scrollTop + 245 + shift);
@@ -546,7 +575,7 @@ export class WorkflowCanvas {
       card.style.left = `${node.x}px`;
       card.style.top = `${node.y}px`;
       const head = element("div", "workflow-node-head");
-      const title = button(titleOf(node) + (SUPER_COMPLETION_NODE_KINDS.has(node.kind) ? "（已停用）" : ""), () => void this.openCard(node), "workflow-node-title");
+      const title = button(titleOf(node), () => void this.openCard(node), "workflow-node-title");
       const move = button("⠿", () => {
         if (!this.selection.has(node.id)) this.setSelected(node.id);
       }, "workflow-node-move");
@@ -613,10 +642,6 @@ export class WorkflowCanvas {
     }
     const definition = definitions[node.kind];
     if (node.kind !== "image") this.inspector.append(element("strong", "workflow-inspector-title", titleOf(node)));
-    if (SUPER_COMPLETION_NODE_KINDS.has(node.kind)) {
-      this.inspector.append(element("p", "", "超级补全暂时停用；已保存的节点和结果会保留。"));
-      return;
-    }
     const locked = this.locked(node.id);
     const active = this.activeRun(node.id);
     if (active) {
@@ -690,8 +715,7 @@ export class WorkflowCanvas {
         if (node.kind !== "photo") this.invalidate(node.id);
         this.save();
         this.renderNodes();
-        if (node.kind === "photo" || (node.kind === "generate" && field.key === "quality") || (node.kind === "export" && field.key === "form") ||
-            (node.kind === "super" && field.key === "source")) {
+        if (node.kind === "photo" || (node.kind === "generate" && field.key === "quality") || (node.kind === "export" && field.key === "form")) {
           this.renderInspector();
         }
         if (this.preview.dialog.open) void this.openCard(node, undefined, false);
@@ -870,6 +894,13 @@ export class WorkflowCanvas {
       }
       return;
     }
+    if (node.kind === "repair") {
+      const output = this.outputs.get(node.id);
+      if (output && (output.port === "repair" || output.port === "model")) {
+        this.repairPanel.open(await getProject(output.project));
+        return;
+      }
+    }
     this.preview.parameters.append(this.inspector);
     let output = this.outputs.get(node.id);
     if ((node.kind === "image" || node.kind === "photo") && this.files.get(node.id)?.image) {
@@ -907,7 +938,7 @@ export class WorkflowCanvas {
     const message = output ? "此节点的结果" : exposed ?
       (previewNode ? "连接的模型结果" : "当前显示上游输入，此节点尚无结果") :
       state?.message ?? "此节点还没有可预览的结果";
-    const editMask = node.kind === "imageMask" && output?.port === "image" && output.mask ? (file: File, labels: Record<string, string>) => {
+    const editMask = node.kind === "imageMask" && output?.port === "image" && output.mask ? (file: File, labels: Record<string, string>, source?: "chat") => {
       if (this.outputs.get(node.id) !== output) return;
       if (this.locked(node.id)) {
         this.status.textContent = "当前任务正在使用此 Mask，请先停止任务再修改。";
@@ -917,10 +948,12 @@ export class WorkflowCanvas {
       const edited = { ...output, mask: file, maskLabels: labels };
       this.outputs.set(node.id, edited);
       this.rememberImage(node.id, edited);
-      this.states.set(node.id, { phase: "success", message: "Mask 已合并" });
+      this.states.set(node.id, { phase: "success", message: source === "chat" ? "Mask 已通过对话更新" : "Mask 已合并" });
       this.save();
       this.renderNodes();
-      this.status.textContent = "已更新 Mask。后续节点会使用新的色块和标签。";
+      this.status.textContent = source === "chat"
+        ? "已应用对话生成的 Mask。后续节点会使用新图片和标签。"
+        : "已更新 Mask。后续节点会使用新的色块和标签。";
       void this.openCard(node);
     } : undefined;
     const hasPicker = definitions[node.kind].fields?.some(field => field.key === "parts" || (field.key === "part" && node.values.form === "single"));
@@ -1095,7 +1128,7 @@ export class WorkflowCanvas {
     }
     this.menu.append(element("span", "workflow-link-caption", "新建并连接"));
     for (const [kind, definition] of Object.entries(definitions)) {
-      if (kind === "poseLegacy" || SUPER_COMPLETION_NODE_KINDS.has(kind as NodeKind)) continue;
+      if (kind === "poseLegacy" || REMOVED_NODE_KINDS.has(kind)) continue;
       for (const slot of inputSlots(kind as NodeKind).filter(s => s.ports.includes(type))) {
         this.menu.append(button(definition.title + (definition.slots ? " · " + slot.label : ""), () => {
           this.closeMenu();
@@ -1402,7 +1435,7 @@ export class WorkflowCanvas {
   }
 
   private canRun(id: string): boolean {
-    if (SUPER_COMPLETION_NODE_KINDS.has(this.find(id)?.kind as NodeKind)) return false;
+    if (REMOVED_NODE_KINDS.has(this.find(id)?.kind ?? "")) return false;
     return ![...this.ancestors(id)].some(source => this.locked(source) && (source === id || !this.outputs.has(source)));
   }
 
@@ -1478,7 +1511,7 @@ export class WorkflowCanvas {
     }
     const run: Run = {
       controller: new AbortController(), locked: new Set(), workflow: !id,
-      queue: new Set(id ? [id] : this.graph.nodes.filter(node => !SUPER_COMPLETION_NODE_KINDS.has(node.kind)).map(node => node.id)),
+      queue: new Set(id ? [id] : this.graph.nodes.filter(node => !REMOVED_NODE_KINDS.has(node.kind)).map(node => node.id)),
     };
     const { signal } = run.controller;
     this.runs.add(run);
@@ -1488,9 +1521,9 @@ export class WorkflowCanvas {
       this.refreshControls();
     }, { once: true });
     const visiting = new Set<string>();
+    let awaitingRepair = false;
     const runNode = async (node: WorkflowNode): Promise<NodeOutput | undefined> => {
       signal.throwIfAborted();
-      if (SUPER_COMPLETION_NODE_KINDS.has(node.kind)) throw new Error("超级补全暂时停用");
       if (this.outputs.has(node.id)) return this.outputs.get(node.id);
       if (visiting.has(node.id)) throw new Error("工作流中存在循环");
       visiting.add(node.id);
@@ -1508,7 +1541,8 @@ export class WorkflowCanvas {
         for (const { slot, source } of incoming) {
           if (!source) continue;
           const result = await runNode(source);
-          if (!result || !slot.ports.includes(result.port)) throw Error("上游未输出" + slot.label);
+          if (!result || result.port === "repair" || !slot.ports.includes(result.port))
+            throw Error(result?.port === "repair" ? "请先在保形修复节点选择候选部件" : "上游未输出" + slot.label);
           inputs[slot.key] = result;
         }
       }
@@ -1568,11 +1602,16 @@ export class WorkflowCanvas {
         this.pending.delete(node.id);
         this.outputs.set(node.id, output);
         if (output && (output.port === "image" || "model" in output)) this.rememberImage(node.id, output);
-        const showDetail = node.kind === "agent" || node.kind === "export" || node.kind === "super";
-        this.states.set(node.id, { phase: "success", message: output?.port === "posed" ? output.report ?? "已摆姿" : showDetail ? latest || "已完成" : "已完成" });
+        const showDetail = node.kind === "agent" || node.kind === "export" || node.kind === "repair";
+        this.states.set(node.id, { phase: "success", message: output?.port === "posed" ? output.report ?? "已摆姿" : output?.port === "repair" ? "请选择修复候选" : showDetail ? latest || "已完成" : "已完成" });
         this.save();
         run.current = undefined;
-        if (output && node.kind !== "poseLegacy" && node.kind !== "poseStudio" && !appliedView && !node.kind.startsWith("preview") && this.preview.dialog.open && this.selected === node.id) {
+        if (node.kind === "repair" && output?.port === "repair") {
+          awaitingRepair = true;
+          for (const target of run.queue) if (this.ancestors(target).has(node.id)) run.queue.delete(target);
+          this.repairPanel.open(await getProject(output.project));
+        }
+        if (output && node.kind !== "repair" && node.kind !== "poseLegacy" && node.kind !== "poseStudio" && !appliedView && !node.kind.startsWith("preview") && this.preview.dialog.open && this.selected === node.id) {
           void this.openCard(node);
         }
         return output;
@@ -1610,7 +1649,7 @@ export class WorkflowCanvas {
         run.locked = this.ancestors(target);
         await runNode(node);
       }
-      this.status.textContent = resume ? "已恢复任务结果。" : id ? "节点运行完成。" : "工作流运行完成。";
+      this.status.textContent = awaitingRepair ? "修复候选已生成，选中候选后会直接更新下游输入。" : resume ? "已恢复任务结果。" : id ? "节点运行完成。" : "工作流运行完成。";
     } catch (error) {
       this.status.textContent = error instanceof Error ? error.message : String(error);
     } finally {

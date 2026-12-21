@@ -10,10 +10,19 @@ import trimesh
 from fastapi.testclient import TestClient
 
 from core import exporters, mesh_ops
-from core.surface_repair import repair_part, run_repair
+from core.surface_repair import reference_prompt, repair_part, run_repair
 
 
 class RepairTests(unittest.TestCase):
+    def test_reference_prompt_stays_within_tripo_limit(self):
+        descriptors=[{'name':f'tripo_part_{i}', 'label':'cushion'*40,
+                      'openings':[{'vertices':list(range(1000))}]*60} for i in range(8)]
+        prompt=reference_prompt(descriptors)
+        self.assertLessEqual(len(prompt),1800)
+        self.assertLessEqual(len(prompt.encode('utf-8')),1800)
+        self.assertIn('tripo_part_0',prompt)
+        self.assertNotIn('vertices',prompt)
+
     def test_closed_surface_preserved(self):
         source=trimesh.creation.box()
         result, report=repair_part(source)

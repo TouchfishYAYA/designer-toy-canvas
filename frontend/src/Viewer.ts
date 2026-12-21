@@ -355,7 +355,8 @@ export class Viewer {
       const geom = obj.geometry as THREE.BufferGeometry;
       // 高模预览 GLB 为性能考虑可能不携带 NORMAL；只在缺失时计算平滑顶点法线。
       // 不合并顶点，避免破坏 UV 接缝、材质边界和本应保留的硬边。
-      if (!geom.getAttribute("normal")) geom.computeVertexNormals();
+      const missingNormals = !geom.getAttribute("normal");
+      if (missingNormals) geom.computeVertexNormals();
       const orig = obj.material;
       // 每个部件独立高亮，即使原 GLB 共用贴图材质。
       const material = (orig instanceof THREE.MeshStandardMaterial || orig instanceof THREE.MeshBasicMaterial) && orig.map
@@ -367,6 +368,9 @@ export class Viewer {
           roughness: 0.85,
         });
       if (material instanceof THREE.MeshStandardMaterial) material.flatShading = false;
+      // Segment GLBs can omit normals and contain inconsistent triangle winding.
+      // Render both sides so a valid part does not disappear behind back-face culling.
+      if (missingNormals) material.side = THREE.DoubleSide;
       // 面片略微后退，网格线叠加时不与表面 z-fighting。
       material.polygonOffset = true;
       material.polygonOffsetFactor = 1;

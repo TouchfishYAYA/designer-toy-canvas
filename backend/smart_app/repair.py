@@ -30,11 +30,15 @@ class AdoptRequest(BaseModel):
     accept_unchecked: bool = False
 
 
-def selected_candidate(directory, run, names, *, validate=False):
+class WorkflowSelectionRequest(BaseModel):
+    part_names: list[str]
+
+
+def selected_candidate(directory, run, names, *, validate=False, original_path=None):
     """Use confirmed geometry for every part the user did not select."""
     names = set(names)
     rows = {r['name']: r for r in run.get('report', {}).get('parts', [])}
-    originals = mesh_ops.load_parts(directory/'confirmed.glb')
+    originals = mesh_ops.load_parts(original_path or directory/'confirmed.glb')
     candidates = {p.name: p for p in mesh_ops.load_parts(directory/'candidate.glb')}
     known = {p.name for p in originals}
     if not names or not names <= known or not names <= candidates.keys():
@@ -69,6 +73,19 @@ def register(app, ctx):
         run = next((r for r in snap.get('repair_runs', []) if r['id'] == run_id), None)
         if run is None: raise HTTPException(404, '修复任务不存在')
         return run
+
+    def workflow_baseline(project, snap, run):
+        """Use the input before the first workflow repair in this revision chain."""
+        current = run
+        seen = {run['id']}
+        while current['binding']['revision_name']:
+            parent = next((item for item in snap.get('repair_runs', [])
+                           if item.get('workflow_revision') == current['binding']['revision_name']), None)
+            if parent is None or parent['id'] in seen:
+                break
+            seen.add(parent['id'])
+            current = parent
+        return (project.workdir/'repairs'/current['id']/'confirmed.glb', current['binding'])
 
     def worker(project, run_id):
         run = find(project.snapshot(), run_id)
@@ -170,14 +187,18 @@ def register(app, ctx):
         return project.snapshot()
 
     @app.get('/api/projects/{project_id}/repairs/{run_id}/{artifact}')
-    def artifact(project_id: str, run_id: str, artifact: str, part_names: str = ''):
+    def artifact(project_id: str, run_id: str, artifact: str, part_names: str = '', workflow: bool = False):
         project = ctx._project(project_id)
-        run = find(project.snapshot(), run_id)
+        snap = project.snapshot()
+        run = find(snap, run_id)
+        baseline_path = workflow_baseline(project, snap, run)[0] if workflow else None
         if artifact == 'selection':
             if run['status'] not in ('checked', 'needs_attention'):
                 raise HTTPException(409, '修复候选尚未完成')
-            parts = selected_candidate(project.workdir/'repairs'/run_id, run, part_names.split(','))
+            parts = selected_candidate(project.workdir/'repairs'/run_id, run, part_names.split(','), original_path=baseline_path)
             return Response(mesh_ops.combined_scene(parts).export(file_type='glb'), media_type='model/gltf-binary')
+        if artifact == 'before' and baseline_path:
+            return FileResponse(baseline_path)
         names = {'before': 'confirmed.glb', 'candidate': 'candidate.glb', 'reference': 'reference.png',
                  'reference-input': 'reference_input.png', 'report': 'report.json',
                  'plan': 'geometry_plan.json', 'measurements': 'measurements.json'}
@@ -282,6 +303,103 @@ def register(app, ctx):
                     restore_file=str(folder/'previous.glb'))
                 data.update(active_revision=name, active_repair=run_id, status='success', stage='repair_review',
                     progress=100, message='已按人工确认采纳所选部件；装配与打印检查仍未通过')
+            return project.mutate(save)
+
+    @app.post('/api/projects/{project_id}/repairs/{run_id}/workflow-selection')
+    def workflow_selection(project_id: str, run_id: str, req: WorkflowSelectionRequest):
+        """Update the workflow branch from its checked candidate selection."""
+        project = ctx._project(project_id)
+        with project._lock:
+            snap = project.snapshot()
+            run = find(snap, run_id)
+            original = run['binding']
+            workflow_revision = run.get('workflow_revision') or f'repair_{run_id}_workflow'
+            current = binding(snap)
+            original_active = current == original
+            workflow_active = (current['round_name'] == original['round_name'] and
+                               current['revision_name'] == workflow_revision and not current['part_merges'] and
+                               run.get('workflow_revision') == workflow_revision)
+            round_data = next((item for item in snap['rounds'] if item['name'] == original['round_name']), None)
+            parent_exists = original['revision_name'] is None or any(
+                item['name'] == original['revision_name'] for item in (round_data or {}).get('revisions', []))
+            branch_switchable = (current['round_name'] == original['round_name'] and
+                                 not current['part_merges'] and parent_exists)
+            if snap['status'] == 'running' or not (original_active or workflow_active or branch_switchable):
+                raise HTTPException(409, '部件版本已变化或任务正在运行，请重新打开修复节点')
+            if run['status'] not in ('checked', 'needs_attention') or not run.get('report', {}).get('candidate'):
+                raise HTTPException(409, '修复候选尚未完成')
+            selected = sorted(set(req.part_names))
+            if len(selected) > run['part_count']:
+                raise HTTPException(422, '候选部件数量无效')
+            directory = project.workdir/'repairs'/run_id
+            manifest_path = project.workdir/'manifest.json'
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            entry = next(r for r in manifest['segment_rounds'] if r['name'] == original['round_name'])
+            viewer = project.workdir/'viewer.glb'
+            baseline_path, baseline_binding = workflow_baseline(project, snap, run)
+            original_viewer = directory/'workflow-original.glb'
+            original_snap = {**snap, 'active_revision': baseline_binding['revision_name']}
+            previous = ctx._active_result(original_snap)
+
+            if not selected:
+                if not run.get('workflow_revision'):
+                    return snap
+                shutil.copyfile(baseline_path, viewer)
+                entry['part_merges'] = baseline_binding['part_merges']
+                manifest.update(viewer_glb=str(viewer), parts=previous.get('parts', []))
+                save_json(manifest_path, manifest)
+                def clear(data):
+                    ctx._active_round(data)['part_merges'] = baseline_binding['part_merges']
+                    item = find(data, run_id)
+                    item.pop('applied_revision', None)
+                    item.pop('manual_review', None)
+                    data.update(active_revision=baseline_binding['revision_name'], active_repair=run_id,
+                                status='success', stage='repair_review', progress=100,
+                                message='未选择修复候选，保留原模型')
+                return project.mutate(clear)
+
+            parts = selected_candidate(directory, run, selected, original_path=baseline_path)
+            shutil.copyfile(baseline_path, original_viewer)
+            source = directory/'workflow-selected.glb'
+            exporters.export_glb_combined(parts, source)
+            shutil.copyfile(source, viewer)
+            review = {'part_names': selected, 'accepted_at': datetime.now(timezone.utc).isoformat(),
+                      'status': 'selected_in_workflow', 'assembly_status': 'unchecked',
+                      'source_report_status': run['report']['status']}
+            revision = {'name': workflow_revision, 'task_id': '',
+                        'part_names': [part.name for part in parts],
+                        'completion_mode': 'surface_repair', 'palette_seed': None,
+                        'completed_glb': str(source), 'assembled_glb': str(source),
+                        'rendered_image': None, 'parts': [part.info() for part in parts],
+                        'credits': 0, 'local_assembly': True,
+                        'repair_review': review, 'repair_source_run': run_id,
+                        'dovetail_cuts': [cut for cut in previous.get('dovetail_cuts', [])
+                                          if not {cut['a'], cut['b']}.intersection(selected)],
+                        'dovetail_sources': {key: value for key, value in previous.get('dovetail_sources', {}).items()
+                                             if key not in selected}}
+            revisions = entry.setdefault('revisions', [])
+            old = next((i for i, item in enumerate(revisions) if item['name'] == workflow_revision), None)
+            if old is None:
+                revisions.append(revision)
+            else:
+                revisions[old] = revision
+            entry['part_merges'] = []
+            manifest.update(viewer_glb=str(viewer), parts=revision['parts'])
+            save_json(manifest_path, manifest)
+            def save(data):
+                target = ctx._active_round(data)
+                revisions = target.setdefault('revisions', [])
+                old = next((i for i, item in enumerate(revisions) if item['name'] == workflow_revision), None)
+                if old is None:
+                    revisions.append(revision)
+                else:
+                    revisions[old] = revision
+                target['part_merges'] = []
+                find(data, run_id).update(workflow_revision=workflow_revision,
+                                          applied_revision=workflow_revision, manual_review=review)
+                data.update(active_revision=workflow_revision, active_repair=run_id,
+                            status='success', stage='repair_review', progress=100,
+                            message=f'已将 {len(selected)} 个修复候选送往下游节点')
             return project.mutate(save)
 
     @app.post('/api/projects/{project_id}/repairs/{run_id}/restore')

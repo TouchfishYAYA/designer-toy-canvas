@@ -56,7 +56,7 @@ class TripoSessionTest(unittest.TestCase):
             self.assertIn(self.client.post("/api/settings/" + route, json={"api_key": "old"}).status_code, (404, 405))
         self.assertFalse(config.ENV_FILE.exists())
         self.assertFalse(config.tripo_session().key)
-        with patch.dict(os.environ, {"TRIPO_API_KEY": "old", "OPENAI_API_KEY": "old"}):
+        with patch.dict(os.environ, {"TRIPO_API_KEY": "old"}):
             self.assertEqual(self.client.post("/api/settings/verify").status_code, 400)
             with self.assertRaises(TripoError):
                 TripoClient()
@@ -125,10 +125,15 @@ class TripoSessionTest(unittest.TestCase):
             body = json.loads(content)
             self.assertEqual(body["model"], chat_model)
             if i >= 2:
-                self.assertEqual(sum(p["type"] == "image_url" for p in body["messages"][-1]["content"]), 2)
+                self.assertEqual(sum(p["type"] == "image_url" for p in body["messages"][-1]["content"]), 1 if i == 2 else 2)
+            if i == 2:
+                from base64 import b64decode
+                encoded = body["messages"][-1]["content"][1]["image_url"]["url"].split(",", 1)[1]
+                with Image.open(io.BytesIO(b64decode(encoded))) as paired:
+                    self.assertEqual(paired.size, (1536, 768))
 
     def test_no_server_key_fallback_for_chat_or_modeling(self):
-        with patch.dict(os.environ, {"TRIPO_API_KEY": "server", "OPENAI_API_KEY": "server"}), \
+        with patch.dict(os.environ, {"TRIPO_API_KEY": "server"}), \
                 patch.object(llm.httpx, "post") as post:
             with self.assertRaises(TripoError):
                 llm.chat_completion({"messages": []})
@@ -137,6 +142,46 @@ class TripoSessionTest(unittest.TestCase):
             self.assertEqual(reply.status_code, 400)
             self.assertEqual(main.recent_projects(), [])
             post.assert_not_called()
+
+    def test_retired_openai_endpoint_and_headers_do_not_select_another_provider(self):
+        self.assertIn(self.client.post("/api/settings/openai/verify").status_code, (404, 405))
+        payload = {"message": "整理画布", "nodes": [], "edges": [], "catalog": {}}
+        legacy = {"X-OpenAI-Key": "legacy-key", "X-OpenAI-Model": "gpt-4.1-mini",
+                  "X-OpenAI-Base-URL": "https://relay.example/v1"}
+        with patch.object(llm.httpx, "post", return_value=completion('{"message":"完成","operations":[]}')) as post:
+            reply = self.client.post("/api/workflow-agent", json=payload, headers={**headers("cn"), **legacy})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(post.call_args.args[0], config.TRIPO_REGIONS["cn"] + "/openai/chat/completions")
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], headers("cn")["Authorization"])
+
+    def test_image_mask_node_can_continue_chat_with_edited_mask_context(self):
+        project = main.PROJECTS.create("image-mask-node")
+        project.update(workflow_output="image", status="success", stage="image_mask")
+        image = Image.new("RGB", (2, 2), "white")
+        raw = io.BytesIO()
+        image.save(raw, format="PNG")
+        (project.workdir / "input.png").write_bytes(raw.getvalue())
+        observed = []
+        done = threading.Event()
+
+        def worker(*args, **kwargs):
+            observed.append((args[0].id, args[1], kwargs["reference_image"], kwargs["edited_mask"],
+                             kwargs["edited_mask_context"]))
+            done.set()
+
+        mask = Image.new("RGB", (2, 2), "red")
+        mask_data = io.BytesIO()
+        mask.save(mask_data, format="PNG")
+        with patch.object(main, "_run_mask_chat", worker):
+            response = self.client.post("/api/projects/" + project.id + "/mask-chat-image",
+                headers=headers("cn"), data={"message": "把帽子分开", "labels": json.dumps({"hair": "#FF0000"})},
+                files={"image": ("edited-mask.png", mask_data.getvalue(), "image/png")})
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertTrue(done.wait(2))
+        self.assertEqual(observed[0][0:2], (project.id, "把帽子分开"))
+        self.assertEqual(observed[0][2], project.workdir / "input.png")
+        self.assertEqual(observed[0][3], mask_data.getvalue())
+        self.assertEqual(observed[0][4], "Current Mask labels and colors: hair: #FF0000")
 
     def test_errors_are_sanitized_and_local_commands_work_without_key(self):
         with patch.object(llm.httpx, "post", return_value=httpx.Response(401, text="test-only-cn")) as post:

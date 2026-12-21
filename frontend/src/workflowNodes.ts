@@ -1,10 +1,10 @@
 import {
-  applySuperResult, completeProject, createImageMask, createProject, exportAndDownload, forkProject, getProject, readMaskCandidate, readPoseView,
+  completeProject, createImageMask, createProject, exportAndDownload, forkProject, getProject, readMaskCandidate, readPoseView, startRepair,
   maskChat, mergeParts, recolorProject, resegmentProject, retryParts, segmentWithMask, segmentWithUploadedMask, smartUvProject,
-  readProjectImage, superComplete, textureProject, type CanvasAction, type ModelQuality, type ProjectSnapshot, type SuperReference, type SuperViewSource,
+  readProjectImage, textureProject, type CanvasAction, type ModelQuality, type ProjectSnapshot,
 } from "./api";
 
-export type Port = "image" | "rig" | "posed" | "base" | "model" | "mask" | "super";
+export type Port = "image" | "rig" | "posed" | "base" | "model" | "mask";
 type Field = {
   key: string;
   label: string;
@@ -31,7 +31,7 @@ const file = (key: string, label: string): Field => ({ key, label, type: "file" 
 const parts = text("parts", "选择部件");
 const granularity = select("granularity", "分割粒度", "medium", "coarse", "fine");
 
-export const PORT_LABELS: Record<Port, string> = { image: "图像", rig: "绑骨模型", posed: "可动模型", base: "基模", model: "分割模型", mask: "Mask 候选", super: "超级补全" };
+export const PORT_LABELS: Record<Port, string> = { image: "图像", rig: "绑骨模型", posed: "可动模型", base: "基模", model: "分割模型", mask: "Mask 候选" };
 const imageSlot = (label: string) => ({ label, port: "image" as const });
 export const NODES = {
   image: { title: "参考图", group: "输入", output: "image", fields: [file("image", "参考图"), file("mask", "分割图")] },
@@ -72,13 +72,7 @@ export const NODES = {
   retry: { title: "部件补全", group: "建模", input: "model", output: "model", fields: [parts] },
   merge: { title: "合并部件", group: "建模", input: "model", output: "model", fields: [parts] },
   dovetail: { title: "切割与燕尾榫", group: "建模", input: "model", additionalInputs: ["base"], optionalInput: true },
-  super: { title: "超级补全", group: "建模", input: "model", output: "super", fields: [
-    parts, select("source", "建模来源", "ai", "original", "model", "direct"), text("prompt", "部件补全提示词"),
-  ] },
-  applySuper: { title: "应用超级补全", group: "建模", input: "super", output: "model", fields: [
-    text("superResult", "替换结果"),
-    text("offset", "位移 XYZ（逗号分隔）"), text("rotation", "旋转 XYZ（度，逗号分隔）"), number("scale", "缩放", "1"),
-  ] },
+  repair: { title: "保形修复", group: "建模", input: "model", output: "model", fields: [select("reference", "AI 参考驱动修形（会产生费用）", "false", "true")] },
   uv: { title: "智能 UV", group: "材质", input: "model", output: "model", fields: [select("bake", "烘焙", "auto", "true", "false")] },
   texture: { title: "生成贴图", group: "材质", input: "model", output: "model", fields: [
     select("quality", "贴图质量", "detailed", "standard"), select("pbr", "PBR", "true", "false"),
@@ -95,7 +89,6 @@ export const NODES = {
   previewCurrentMask: { title: "分割 Mask 预览", group: "查看与导出", input: "model" },
   previewMask: { title: "Mask 预览", group: "查看与导出", input: "mask" },
   previewUv: { title: "UV 预览", group: "查看与导出", input: "model" },
-  previewSuper: { title: "补全比较", group: "查看与导出", input: "super" },
   export: { title: "导出模型", group: "查看与导出", input: "model", fields: [
     select("form", "导出形态", "combined", "merged", "single", "parts"),
     select("format", "文件格式", "glb", "obj", "fbx"), text("part", "单部件名或标签"),
@@ -104,7 +97,7 @@ export const NODES = {
 
 export type NodeKind = keyof typeof NODES;
 export const definitions: Record<NodeKind, Definition> = NODES;
-export const SUPER_COMPLETION_NODE_KINDS = new Set<NodeKind>(["super", "applySuper", "previewSuper"]);
+export const REMOVED_NODE_KINDS = new Set<string>(["super", "applySuper", "previewSuper"]);
 export function inputSlots(kind: NodeKind) {
   const def = definitions[kind];
   if (def.slots) return Object.entries(def.slots).map(([key, s]) => ({ key, label: s.label, ports: [s.port] }));
@@ -125,9 +118,9 @@ export type NodeOutput =
   | { port: "base"; project: string }
   | { port: "model"; project: string }
   | { port: "mask"; project: string; candidate: number }
-  | { port: "super"; project: string; result: string; results?: string[] };
+  | { port: "repair"; project: string; run: string };
 export type ProjectOutput = Exclude<NodeOutput, { port: "image" } | RigOutput>;
-export type PreviewRequest = { project: string; kind: "preview" | "previewBase" | "previewCurrentMask" | "previewMask" | "previewUv" | "previewSuper"; values: NodeValues; index?: number; result?: string };
+export type PreviewRequest = { project: string; kind: "preview" | "previewBase" | "previewCurrentMask" | "previewMask" | "previewUv"; values: NodeValues; index?: number };
 export type WorkflowHost = {
   preview(request: PreviewRequest): Promise<void>;
   agent(project: ProjectSnapshot, message: string, showView?: (action: CanvasAction) => Promise<string>): Promise<string>;
@@ -135,7 +128,7 @@ export type WorkflowHost = {
 
 export type TaskControl = { signal: AbortSignal; started(id: string): void };
 
-type NodeProgress = (message: string, reference?: SuperReference) => void;
+type NodeProgress = (message: string) => void;
 
 export async function waitForProject(id: string, progress: NodeProgress, signal?: AbortSignal): Promise<ProjectSnapshot> {
   const deadline = Date.now() + 45 * 60_000;
@@ -156,7 +149,7 @@ export async function waitForProject(id: string, progress: NodeProgress, signal?
       if (snap.status === "cancelled" || snap.cancel_requested) throw new DOMException("已停止", "AbortError");
       if (snap.status === "success") return snap;
       if (snap.status === "failed") throw new Error(snap.error || snap.message || "项目任务失败");
-      progress(`${snap.message || "任务进行中"} · ${snap.progress}%`, snap.super_reference ?? undefined);
+      progress(`${snap.message || "任务进行中"} · ${snap.progress}%`);
     }
     await new Promise<void>((resolve) => {
       const done = () => {
@@ -195,12 +188,11 @@ export async function resumeTask(kind: NodeKind, id: string, progress: NodeProgr
     if (!candidate) throw new Error("未生成 Mask 候选");
     return { port: "mask", project: id, candidate };
   }
-  if (kind === "super") {
-    const results = output.super_batch_results ?? output.super_completions?.slice(-1).map(item => item.id);
-    const result = results?.[0];
-    if (!result) throw new Error("未生成超级补全结果");
-    progress(output.message);
-    return { port: "super", project: id, result, results };
+  if (kind === "repair") {
+    const run = output.repair_runs?.find(item => item.id === output.active_repair);
+    if (!run) throw new Error("未找到保形修复记录");
+    return run.applied_revision === output.active_revision && Boolean(run.applied_revision)
+      ? { port: "model", project: id } : { port: "repair", project: id, run: run.id };
   }
   if (!output.active_round) throw new Error("项目没有可用分割模型");
   return { port: "model", project: id };
@@ -237,18 +229,10 @@ function required(value: string | undefined, message: string): string {
   return value.trim();
 }
 
-function vector(raw?: string): [number, number, number] {
-  if (!raw?.trim()) return [0, 0, 0];
-  const [x, y, z, extra] = raw.split(/[,，]/).map((value) => value.trim() ? Number(value) : NaN);
-  if (extra !== undefined || ![x, y, z].every(Number.isFinite)) throw new Error("请填写三个以逗号分隔的数字");
-  return [x, y, z];
-}
-
 export async function executeNode(
   kind: NodeKind, values: NodeValues, files: Partial<Record<string, File>>, input: NodeOutput | undefined,
   host: WorkflowHost, progress: NodeProgress, task?: TaskControl,
 ): Promise<NodeOutput | undefined> {
-  if (SUPER_COMPLETION_NODE_KINDS.has(kind)) throw new Error("超级补全暂时停用");
   task?.signal.throwIfAborted();
   if (kind === "image" || kind === "photo") {
     if (!files.image) throw new Error("请在节点参数中选择参考图");
@@ -288,11 +272,10 @@ export async function executeNode(
 async function executeProjectNode(
   kind: NodeKind, values: NodeValues, input: ProjectOutput, host: WorkflowHost, progress: NodeProgress, task?: TaskControl,
 ): Promise<NodeOutput | undefined> {
-  if (kind === "preview" || kind === "previewBase" || kind === "previewCurrentMask" || kind === "previewUv" || kind === "previewMask" || kind === "previewSuper") {
+  if (kind === "preview" || kind === "previewBase" || kind === "previewCurrentMask" || kind === "previewUv" || kind === "previewMask") {
     await host.preview({
       kind, project: input.project, values,
       index: input.port === "mask" ? input.candidate : undefined,
-      result: input.port === "super" ? input.result : undefined,
     });
     return kind === "preview" || kind === "previewBase" ? input : undefined;
   }
@@ -312,8 +295,6 @@ async function executeProjectNode(
   const names = resolveParts(upstream, values.parts);
   if (kind === "retry" && !names.length) throw new Error("请选择至少一个要补全的部件");
   if (kind === "merge" && names.length < 2) throw new Error("请选择至少两个要合并的部件");
-  if (kind === "super" && !names.length) throw new Error("请选择至少一个要超级补全的部件");
-  const superPrompt = kind === "super" && values.source === "original" ? required(values.prompt, "请填写部件补全提示词") : "";
   if (kind === "recolor" && !upstream.active_revision) throw new Error("请先连接补全结果");
   const message = kind === "agent" || kind === "mask" ? required(values.message, "请输入指令") : "";
   progress("正在准备独立分支…");
@@ -329,21 +310,7 @@ async function executeProjectNode(
     case "complete": await completeProject(id); break;
     case "retry": await retryParts(id, names); break;
     case "merge": await mergeParts(project, names); break;
-    case "super": await superComplete(project, names, values.source as SuperViewSource, superPrompt); break;
-    case "applySuper": {
-      if (input.port !== "super") throw new Error("请连接超级补全结果");
-      const scale = Number(values.scale);
-      if (!Number.isFinite(scale) || scale <= 0 || scale > 10) throw new Error("缩放必须大于 0 且不超过 10");
-      const results = input.results ?? [input.result];
-      const selected = values.superResult ? [values.superResult] : results;
-      if (selected.some(result => !results.includes(result))) throw new Error("请重新选择要应用的补全结果");
-      const placement = { offset: vector(values.offset), rotation: vector(values.rotation), scale };
-      for (const result of selected) {
-        task?.signal.throwIfAborted();
-        await applySuperResult(id, result, placement);
-      }
-      break;
-    }
+    case "repair": await startRepair(project, values.reference === "true"); break;
     case "uv": await smartUvProject(id, values.bake === "auto" ? undefined : values.bake === "true"); break;
     case "texture": await textureProject(id, { pbr: values.pbr === "true", quality: values.quality }); break;
     case "recolor": {
@@ -356,5 +323,6 @@ async function executeProjectNode(
     default: throw new Error("该节点无法处理模型输入");
   }
   task?.started(id);
-  return resumeTask(kind, id, progress, task?.signal);
+  const result = await resumeTask(kind, id, progress, task?.signal);
+  return result;
 }
