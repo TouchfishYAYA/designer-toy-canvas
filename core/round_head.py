@@ -200,11 +200,13 @@ def repair_named_pair(parts, originals, reports, labels):
     head_name, hair_names = pair_names(labels)
     available = {p.name: p for p in parts}
     rows = {r['name']: r for r in reports}
-    if not head_name or head_name not in available or any(n not in available for n in hair_names):
+    if not head_name or head_name not in available:
         return False
     rounded = None
     try:
         rounded = rounded_cranium(originals[head_name])
+        if any(name not in available for name in hair_names):
+            raise ValueError('部分头发未生成修复候选，无法建立配合内腔')
         head, hairs, head_row, hair_rows = repair_pair(originals[head_name], [originals[n] for n in hair_names],
             available[head_name].mesh, [available[n].mesh for n in hair_names], rounded=rounded)
     except ValueError as exc:
@@ -217,11 +219,12 @@ def repair_named_pair(parts, originals, reports, labels):
             row['previous_strategy'] = rows[head_name].get('strategy', 'hole_fill')
             rows[head_name].clear()
             rows[head_name].update(name=head_name, reference_driven=False, **row)
-            rows[head_name]['issues'].append('圆润后脑已生成；头发配合未通过，仅供外形预览，不能应用')
+            rows[head_name]['issues'].append('圆润后脑已生成；头发配合未通过，需检查外形与装配')
             available[head_name].mesh = head
         for name in [head_name, *hair_names]:
             rows[name]['issues'].append('圆润头部配合未完成：'+str(exc))
-            rows[name]['status'] = 'needs_attention'
+            if rows[name].get('status') != 'failed':
+                rows[name]['status'] = 'needs_attention'
         return False
     for name, mesh, row in zip([head_name, *hair_names], [head, *hairs], [head_row, *hair_rows]):
         row['previous_strategy'] = rows[name].get('strategy', 'hole_fill')

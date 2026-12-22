@@ -100,6 +100,22 @@ class RoundHeadTests(unittest.TestCase):
         self.assertEqual(reports[1]['status'], 'needs_attention')
         np.testing.assert_array_equal(parts[1].mesh.vertices, invalid_hair.vertices)
 
+    def test_missing_hair_candidate_still_builds_round_head(self):
+        source, closed = open_head()
+        parts = [mesh_ops.Part('face', closed)]
+        reports = [
+            {'name': 'face', 'strategy': 'boundary_patch', 'status': 'needs_attention', 'issues': []},
+            {'name': 'hair', 'status': 'failed', 'issues': ['头发网格修复失败']},
+        ]
+        result = repair_named_pair(parts, {'face': source, 'hair': source}, reports,
+                                   {'face': 'face', 'hair': 'hair'})
+        self.assertFalse(result)
+        self.assertTrue(parts[0].mesh.is_volume)
+        self.assertGreater(parts[0].mesh.bounds[1, 2], .8)
+        self.assertEqual(reports[0]['strategy'], 'rounded_head')
+        self.assertEqual(reports[1]['status'], 'failed')
+        self.assertIn('头发网格修复失败', reports[1]['issues'])
+
     def test_local_repair_runs_pair_without_image_api(self):
         source, _ = open_head()
         hair = trimesh.creation.icosphere(subdivisions=2, radius=1.3)

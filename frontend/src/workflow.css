@@ -428,6 +428,7 @@
 .mask-editor-tools input { color: inherit; background: var(--workflow-bg); border: 1px solid var(--workflow-line); padding: 8px; border-radius: 7px; }
 .mask-editor-tools p { margin: 0; font-size: 12px; color: var(--workflow-muted); }
 .mask-editor-chat { margin-top: 12px; padding: 12px; border: 1px solid var(--workflow-line); border-radius: 10px; background: var(--workflow-panel); }
+.mask-editor-chat-context { margin: 0 0 8px; color: var(--workflow-muted); font-size: 12px; overflow-wrap: anywhere; }
 .mask-editor-chat-messages { display: flex; flex-direction: column; gap: 8px; max-height: 180px; overflow: auto; }
 .mask-editor-chat-messages .mask-msg { max-width: 100%; padding: 9px; border-radius: 8px; background: var(--workflow-bg); }
 .mask-editor-chat-messages .mask-msg.user { align-self: flex-end; }

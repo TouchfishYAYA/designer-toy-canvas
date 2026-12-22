@@ -72,6 +72,7 @@ export interface SegmentRound {
 export interface MaskChatMessage {
   role: "user" | "assistant" | "error";
   text: string;
+  context_id?: string;
   candidate?: number;
   /** role=error 时携带失败的原指令，供「重试」直接重发。 */
   retry?: string;
@@ -427,12 +428,13 @@ export async function maskChat(
 }
 
 /** 继续图像 Mask 节点的对话，参考当前（可能已本地合并）的 Mask。 */
-export async function maskChatImage(projectId: string, mask: File, labels: Record<string, string>, message: string, retry = false): Promise<void> {
+export async function maskChatImage(projectId: string, mask: File, labels: Record<string, string>, message: string, retry = false, contextId?: string): Promise<void> {
   const body = new FormData();
   body.append("image", mask);
   body.append("labels", JSON.stringify(labels));
   body.append("message", message);
   body.append("retry", String(retry));
+  if (contextId) body.append("context_id", contextId);
   await tripoRequest(`${apiRoot}/projects/${projectId}/mask-chat-image`, { method: "POST", body });
 }
 

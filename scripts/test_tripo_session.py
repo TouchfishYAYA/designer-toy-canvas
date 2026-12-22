@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.smart_app import jobstore, main
-from core import config, llm, pose_views
+from core import config, llm, pipeline_smart, pose_views
 from core.errors import TripoError
 from core.tripo_client import TripoClient
 
@@ -166,15 +166,17 @@ class TripoSessionTest(unittest.TestCase):
 
         def worker(*args, **kwargs):
             observed.append((args[0].id, args[1], kwargs["reference_image"], kwargs["edited_mask"],
-                             kwargs["edited_mask_context"]))
+                             kwargs["edited_mask_context"], kwargs["mask_chat_context_id"]))
             done.set()
 
         mask = Image.new("RGB", (2, 2), "red")
         mask_data = io.BytesIO()
         mask.save(mask_data, format="PNG")
+        context_id = "12345678-1234-1234-1234-123456789abc"
         with patch.object(main, "_run_mask_chat", worker):
             response = self.client.post("/api/projects/" + project.id + "/mask-chat-image",
-                headers=headers("cn"), data={"message": "把帽子分开", "labels": json.dumps({"hair": "#FF0000"})},
+                headers=headers("cn"), data={"message": "把帽子分开", "labels": json.dumps({"hair": "#FF0000"}),
+                                            "context_id": context_id},
                 files={"image": ("edited-mask.png", mask_data.getvalue(), "image/png")})
         self.assertEqual(response.status_code, 202, response.text)
         self.assertTrue(done.wait(2))
@@ -182,6 +184,69 @@ class TripoSessionTest(unittest.TestCase):
         self.assertEqual(observed[0][2], project.workdir / "input.png")
         self.assertEqual(observed[0][3], mask_data.getvalue())
         self.assertEqual(observed[0][4], "Current Mask labels and colors: hair: #FF0000")
+        self.assertEqual(observed[0][5], context_id)
+        self.assertEqual(project.snapshot()["mask_chat"]["messages"][-1]["context_id"], context_id)
+
+    def test_merged_mask_replaces_old_chat_split_for_next_candidate(self):
+        workdir = self.root / "merged-mask"
+        workdir.mkdir()
+        original = workdir / "input.png"
+        original.write_bytes(b"original-image")
+        edited = b"merged-mask-image"
+        (workdir / "manifest.json").write_text(json.dumps({
+            "generation": {"image_path": str(original)},
+            "segment_rounds": [],
+            "active_round": None,
+            "mask_chat": {"messages": [
+                {"role": "user", "text": "separate eyes from face"},
+                {"role": "assistant", "text": "old", "labels": "face, eyes, hair"},
+            ], "labels": "face, eyes, hair", "candidates": 1, "credits": 0},
+        }))
+
+        class Client:
+            def __init__(self):
+                self.uploads = []
+                self.image_input = None
+                self.prompt = ""
+
+            def upload_file(self, path):
+                self.uploads.append((Path(path), Path(path).read_bytes()))
+                return f"token-{len(self.uploads)}"
+
+            def image_to_image(self, image, prompt, **kwargs):
+                self.image_input, self.prompt = image, prompt
+                return "task"
+
+            def wait(self, *args):
+                return {"credits_consumed": 0}
+
+            def image_output_url(self, task):
+                return "candidate-url"
+
+            def download(self, url, path):
+                Path(path).write_bytes(b"candidate")
+
+        client = Client()
+        with patch.object(llm, "generate_segment_labels", return_value="face, hair") as labeler:
+            result = pipeline_smart.run_mask_generate(
+                workdir, "make the hair larger", client=client,
+                reference_image=original, edited_mask=edited,
+                edited_mask_labels={"face": "#FF0000", "hair": "#00FF00"},
+                edited_mask_context="Current Mask labels and colors: face: #FF0000, hair: #00FF00",
+                mask_chat_context_id="12345678-1234-1234-1234-123456789abc",
+            )
+        self.assertEqual(labeler.call_args.kwargs["requests"], ["make the hair larger"])
+        self.assertIsNone(labeler.call_args.kwargs["previous_labels"])
+        self.assertEqual(labeler.call_args.kwargs["edited_mask"], edited)
+        self.assertEqual(client.image_input, ["token-1", "token-2"])
+        self.assertEqual([data for _, data in client.uploads], [b"original-image", edited])
+        self.assertNotIn("eyes", client.prompt)
+        self.assertIn("face: #FF0000", client.prompt)
+        self.assertEqual(result["chat"]["messages"][0]["text"], "separate eyes from face")
+        self.assertEqual(result["chat"]["messages"][-1]["label_colors"],
+                         {"face": "#FF0000", "hair": "#00FF00"})
+        self.assertEqual(result["chat"]["messages"][-1]["context_id"],
+                         "12345678-1234-1234-1234-123456789abc")
 
     def test_errors_are_sanitized_and_local_commands_work_without_key(self):
         with patch.object(llm.httpx, "post", return_value=httpx.Response(401, text="test-only-cn")) as post:

@@ -332,6 +332,8 @@ def _run_mask_chat(
     project: Project, message: str, prior_stage: str | None, retry: bool = False,
     reference_image: Path | None = None,
     edited_mask: bytes | None = None, edited_mask_context: str | None = None,
+    edited_mask_labels: dict[str, str] | None = None,
+    mask_chat_context_id: str | None = None,
 ) -> None:
     """生成 Mask 候选；结束后恢复原 stage，避免主视图状态回退。
 
@@ -345,6 +347,8 @@ def _run_mask_chat(
             project.workdir, message, _progress(project), cancel_check=project.cancel_requested, retry=retry,
             edited_mask_context=mask_context,
             edited_mask=edited_mask if edited_mask is not None else (_round_mask(round_data) if mask_context else None),
+            edited_mask_labels=edited_mask_labels,
+            mask_chat_context_id=mask_chat_context_id,
             reference_image=reference_image,
         )
 
@@ -374,7 +378,8 @@ def _run_mask_chat(
                 m for m in chat.get("messages", []) if m.get("role") != "error"
             ]
             chat["messages"].append(
-                {"role": "error", "text": detail, "retry": message}
+                {"role": "error", "text": detail, "retry": message,
+                 **({"context_id": mask_chat_context_id} if mask_chat_context_id else {})}
             )
             data["mask_chat"] = chat
             data.update(
@@ -668,7 +673,9 @@ def mask_chat(project_id: str, req: MaskChatRequest):
 
 def _start_mask_chat(project: Project, snap: dict, raw_message: str, retry: bool,
                      *, reference_image: Path | None = None, edited_mask: bytes | None = None,
-                     edited_mask_context: str | None = None):
+                     edited_mask_context: str | None = None,
+                     edited_mask_labels: dict[str, str] | None = None,
+                     mask_chat_context_id: str | None = None):
     if snap.get("status") == "running":
         raise HTTPException(409, "有任务正在运行，请稍候")
     message = (raw_message or "").strip()
@@ -687,10 +694,12 @@ def _start_mask_chat(project: Project, snap: dict, raw_message: str, retry: bool
         (m for m in reversed(pending_chat["messages"]) if m.get("role") == "user"),
         None,
     )
-    if not (retry and last_user and last_user.get("text") == message):
+    if not (retry and last_user and last_user.get("text") == message
+            and last_user.get("context_id") == mask_chat_context_id):
         pending_chat["messages"] = [
             *pending_chat["messages"],
-            {"role": "user", "text": message},
+            {"role": "user", "text": message,
+             **({"context_id": mask_chat_context_id} if mask_chat_context_id else {})},
         ]
     project.update(
         status="running",
@@ -704,14 +713,17 @@ def _start_mask_chat(project: Project, snap: dict, raw_message: str, retry: bool
         target=_run_mask_chat,
         args=(project, message, snap.get("stage"), retry),
         kwargs={"reference_image": reference_image, "edited_mask": edited_mask,
-                "edited_mask_context": edited_mask_context},
+                "edited_mask_context": edited_mask_context,
+                "edited_mask_labels": edited_mask_labels,
+                "mask_chat_context_id": mask_chat_context_id},
     ).start()
     return {"status": "running"}
 
 
 @app.post("/api/projects/{project_id}/mask-chat-image", status_code=202)
 async def mask_chat_image(project_id: str, image: UploadFile, message: str = Form(...),
-                          labels: str = Form("{}"), retry: bool = Form(False)):
+                          labels: str = Form("{}"), retry: bool = Form(False),
+                          context_id: str = Form("")):
     """Continue a node's Mask conversation using its current edited Mask as context."""
     _check_key()
     project = _project(project_id)
@@ -724,6 +736,8 @@ async def mask_chat_image(project_id: str, image: UploadFile, message: str = For
     mask = await image.read(12 * 1024 * 1024 + 1)
     if not mask or len(mask) > 12 * 1024 * 1024:
         raise HTTPException(422, "Mask 图片须小于 12 MiB")
+    if context_id and not re.fullmatch(r"[0-9a-fA-F-]{36}", context_id):
+        raise HTTPException(422, "Mask 对话上下文无效")
     try:
         names = json.loads(labels)
         if not isinstance(names, dict) or len(names) > 64 or any(
@@ -742,7 +756,9 @@ async def mask_chat_image(project_id: str, image: UploadFile, message: str = For
         if names else "preserve visible parts"
     )
     return _start_mask_chat(project, snap, message, retry, reference_image=reference,
-                            edited_mask=mask, edited_mask_context=context)
+                            edited_mask=mask, edited_mask_context=context,
+                            edited_mask_labels=names,
+                            mask_chat_context_id=context_id or None)
 
 
 @app.get("/api/projects/{project_id}/mask-candidate/{index}")

@@ -114,7 +114,8 @@ export type RigOutput = {
 };
 export type NodeOutput =
   | RigOutput
-  | { port: "image"; image: File; mask?: File; maskLabels?: Record<string, string>; project?: string }
+  | { port: "image"; image: File; mask?: File; maskLabels?: Record<string, string>; project?: string;
+      maskChatContextId?: string; maskChatBase?: File; maskChatBaseLabels?: Record<string, string> }
   | { port: "base"; project: string }
   | { port: "model"; project: string }
   | { port: "mask"; project: string; candidate: number }

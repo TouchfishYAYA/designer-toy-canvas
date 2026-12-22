@@ -16,6 +16,7 @@ export class NodePreview {
   private readonly studio = document.createElement("div");
   private readonly maskEditor = new MaskEditor();
   private readonly maskChatPanel = document.createElement("section");
+  private readonly maskChatContext = document.createElement("p");
   private readonly maskChatMessages = document.createElement("div");
   private readonly maskChatInput = document.createElement("input");
   private readonly maskChatStatus = document.createElement("p");
@@ -23,6 +24,10 @@ export class NodePreview {
   private maskChatProject?: string;
   private maskChatMask?: File;
   private maskChatLabels: Record<string, string> = {};
+  private maskChatContextId?: string;
+  private maskChatBase?: File;
+  private maskChatBaseLabels: Record<string, string> = {};
+  private maskChatBaseUrl?: string;
   private maskChatApply?: (file: File, labels: Record<string, string>, source?: "chat") => void;
   private maskChatPoll = 0;
   private maskChatRenderKey = "";
@@ -59,6 +64,7 @@ export class NodePreview {
     this.studio.hidden = true;
     this.maskChatPanel.className = "mask-editor-chat";
     this.maskChatPanel.hidden = true;
+    this.maskChatContext.className = "mask-editor-chat-context";
     this.maskChatMessages.className = "mask-editor-chat-messages";
     this.maskChatInput.type = "text";
     this.maskChatInput.maxLength = 1000;
@@ -74,7 +80,7 @@ export class NodePreview {
       event.preventDefault();
       void this.sendMaskChat();
     });
-    this.maskChatPanel.append(this.maskChatMessages, chatForm, this.maskChatStatus);
+    this.maskChatPanel.append(this.maskChatContext, this.maskChatMessages, chatForm, this.maskChatStatus);
     this.maskEditor.root.append(this.maskChatPanel);
     this.maskEditor.chat.addEventListener("click", () => {
       this.maskChatPanel.hidden = !this.maskChatPanel.hidden;
@@ -247,6 +253,11 @@ export class NodePreview {
     this.maskEditor.root.classList.remove("chat-open");
     this.maskChatProject = undefined;
     this.maskChatMask = undefined;
+    this.maskChatContextId = undefined;
+    this.maskChatBase = undefined;
+    this.maskChatBaseLabels = {};
+    if (this.maskChatBaseUrl) URL.revokeObjectURL(this.maskChatBaseUrl);
+    this.maskChatBaseUrl = undefined;
     this.maskChatApply = undefined;
     this.maskChatRenderKey = "";
     this.partLabels.hidden = true;
@@ -272,6 +283,13 @@ export class NodePreview {
           this.maskChatProject = result.project;
           this.maskChatMask = result.mask;
           this.maskChatLabels = result.maskLabels ?? {};
+          this.maskChatContextId = result.maskChatContextId;
+          this.maskChatBase = result.maskChatBase;
+          this.maskChatBaseLabels = result.maskChatBaseLabels ?? {};
+          this.maskChatBaseUrl = this.maskChatBase ? URL.createObjectURL(this.maskChatBase) : undefined;
+          this.maskChatContext.textContent = Object.keys(this.maskChatLabels).length
+            ? `当前 Mask 标签：${Object.keys(this.maskChatLabels).join("、")}。后续对话以当前 Mask 为准。`
+            : "后续对话以当前 Mask 图像为准。";
           this.maskChatApply = editMask;
           this.maskEditor.chat.hidden = !result.project;
           return;
@@ -383,7 +401,7 @@ export class NodePreview {
     this.maskChatSend.disabled = true;
     this.maskChatStatus.textContent = "正在提交 Mask 修改…";
     try {
-      await maskChatImage(project, mask, this.maskChatLabels, message, retry);
+      await maskChatImage(project, mask, this.maskChatLabels, message, retry, this.maskChatContextId);
       if (this.version !== version) return;
       this.maskChatInput.value = "";
       await this.pollMaskChat(project, version);
@@ -411,18 +429,32 @@ export class NodePreview {
 
   private renderMaskChat(snap: ProjectSnapshot, version: number): void {
     const running = snap.status === "running";
+    const messages = (snap.mask_chat?.messages ?? []).filter(message =>
+      !this.maskChatContextId || message.context_id === this.maskChatContextId);
     this.maskChatSend.disabled = running;
     this.maskChatStatus.textContent = running
       ? `${snap.message} · ${snap.progress}%`
-      : snap.status === "failed" ? snap.error ?? "Mask 修改失败" : "";
-    const key = JSON.stringify(snap.mask_chat?.messages ?? []);
+      : snap.status === "failed" && messages.some(message => message.role === "error")
+        ? snap.error ?? "Mask 修改失败" : "";
+    const key = JSON.stringify([this.maskChatContextId, messages]);
     if (key === this.maskChatRenderKey) {
       for (const button of this.maskChatMessages.querySelectorAll<HTMLButtonElement>("button[data-apply-mask]")) button.disabled = running;
       return;
     }
     this.maskChatRenderKey = key;
     this.maskChatMessages.replaceChildren();
-    for (const message of snap.mask_chat?.messages ?? []) {
+    if (this.maskChatContextId && this.maskChatBaseUrl) {
+      const base = document.createElement("div");
+      base.className = "mask-msg assistant";
+      const text = document.createElement("p");
+      text.textContent = `合并后的 Mask · ${Object.keys(this.maskChatBaseLabels).join("、")}`;
+      const image = document.createElement("img");
+      image.src = this.maskChatBaseUrl;
+      image.alt = "合并后的 Mask，当前对话的起点";
+      base.append(text, image);
+      this.maskChatMessages.append(base);
+    }
+    for (const message of messages) {
       const bubble = document.createElement("div");
       bubble.className = `mask-msg ${message.role}`;
       const text = document.createElement("p");

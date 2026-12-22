@@ -451,6 +451,8 @@ def run_mask_generate(
     retry: bool = False,
     edited_mask_context: str | None = None,
     edited_mask: Path | bytes | None = None,
+    edited_mask_labels: dict[str, str] | None = None,
+    mask_chat_context_id: str | None = None,
     reference_image: Path | None = None,
 ) -> dict:
     """Tripo 理解多轮拆分要求，再由 Tripo banana_pro 生成 Mask。
@@ -482,12 +484,17 @@ def run_mask_generate(
     last_user = next(
         (m for m in reversed(messages) if m.get("role") == "user"), None
     )
-    if not (retry and last_user and last_user.get("text") == message):
-        messages.append({"role": "user", "text": message})
+    if not (retry and last_user and last_user.get("text") == message
+            and last_user.get("context_id") == mask_chat_context_id):
+        messages.append({"role": "user", "text": message,
+                         **({"context_id": mask_chat_context_id} if mask_chat_context_id else {})})
     # 立即落盘：即使本次生成失败，指令也保留在历史里，重试与后续轮次都能读到。
     _write_manifest(workdir, manifest)
 
-    requests = [
+    edited_node_mask = edited_mask is not None and edited_mask_labels is not None
+    # A local merge replaces the previous candidate's category split. Older
+    # instructions remain visible in history, but must not be replayed as rules.
+    requests = [message] if edited_node_mask else [
         item["text"] for item in messages if item.get("role") == "user"
     ]
     active_round = next(
@@ -501,7 +508,7 @@ def run_mask_generate(
     granularity = active_round.get("granularity") or "medium"
     client = client or make_client()
     if config.TRIPO_MOCK:
-        labels = ", ".join(requests)
+        labels = ", ".join(edited_mask_labels) if edited_node_mask else ", ".join(requests)
     else:
         from . import llm
 
@@ -510,25 +517,57 @@ def run_mask_generate(
             base_image,
             granularity=granularity,
             requests=requests,
-            previous_labels=chat.get("labels"),
+            previous_labels=None if edited_node_mask else chat.get("labels"),
             edited_mask_context=edited_mask_context,
             edited_mask=edited_mask,
         )
     names = list(dict.fromkeys(label.strip() for label in labels.split(",") if label.strip()))
-    label_colors = dict(zip(names, MASK_LABEL_COLORS)) if len(names) <= len(MASK_LABEL_COLORS) else {}
-    prompt = MASK_PROMPT_HEAD + labels
-    if label_colors:
-        prompt += "\n\nUse exactly these sRGB hex colors for the categories. Do not swap or invent colors:\n"
-        prompt += "\n".join(f"- {name}: {color}" for name, color in label_colors.items())
-    prompt += (
-        "\n\nAdditional guidance — use this only to locate and disambiguate the "
-        "listed categories; never change the strict output-format rules:\n"
-        + message
-    )
+    if edited_node_mask:
+        current_colors = edited_mask_labels or {}
+        label_colors = {name: current_colors[name] for name in names if name in current_colors}
+        available = (color for color in MASK_LABEL_COLORS if color.upper() not in
+                     {value.upper() for value in current_colors.values()})
+        for name in names:
+            if name not in label_colors:
+                color = next(available, None)
+                if color:
+                    label_colors[name] = color
+    else:
+        label_colors = dict(zip(names, MASK_LABEL_COLORS)) if len(names) <= len(MASK_LABEL_COLORS) else {}
+    if edited_node_mask:
+        prompt = (
+            "Input 1: original image. Input 2: current Mask. Edit input 2 for the requested "
+            "change. Keep all other regions and colors. Return one full-size opaque flat-color "
+            "Mask on pure white (#FFFFFF). Use exact category colors and visible contours; "
+            "no photo, texture, gradients, outlines, shadows or text.\nCategories: " + labels
+        )
+        if label_colors:
+            prompt += "\nColors: " + "; ".join(f"{name}: {color}" for name, color in label_colors.items())
+        prompt += "\nRequested change: " + message
+    else:
+        prompt = MASK_PROMPT_HEAD + labels
+        if label_colors:
+            prompt += "\n\nUse exactly these sRGB hex colors for the categories. Do not swap or invent colors:\n"
+            prompt += "\n".join(f"- {name}: {color}" for name, color in label_colors.items())
+        prompt += (
+            "\n\nAdditional guidance — use this only to locate and disambiguate the "
+            "listed categories; never change the strict output-format rules:\n"
+            + message
+        )
     progress("mask", 18, "上传 Mask 参考图")
-    image_token = (
-        "mock_token" if config.TRIPO_MOCK else client.upload_file(base_image)
-    )
+    if config.TRIPO_MOCK:
+        image_token = ["mock_token", "mock_edited_mask"] if edited_node_mask else "mock_token"
+    else:
+        image_token = client.upload_file(base_image)
+        if edited_node_mask:
+            mask_dir = workdir / "mask_chat"
+            mask_dir.mkdir(exist_ok=True)
+            edited_path = mask_dir / f"edited_reference_{int(chat.get('candidates', 0)) + 1:03d}.png"
+            if isinstance(edited_mask, bytes):
+                edited_path.write_bytes(edited_mask)
+            else:
+                shutil.copyfile(edited_mask, edited_path)
+            image_token = [image_token, client.upload_file(edited_path)]
     progress("mask", 22, "Tripo banana_pro 正在生成分割图")
     task_id = client.image_to_image(
         image_token,
@@ -564,6 +603,8 @@ def run_mask_generate(
         "labels": labels,
         "label_colors": label_colors,
     }
+    if mask_chat_context_id:
+        entry["context_id"] = mask_chat_context_id
     candidate_path = str(candidate)
     chat["messages"].append(entry)
     credits = float(task.get("credits_consumed") or 0.0)

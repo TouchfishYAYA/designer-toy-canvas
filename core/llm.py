@@ -56,10 +56,9 @@ def _user_text(
     granularity: str, requests: list[str], previous_labels: str | None,
     edited_mask_context: str | None = None, has_edited_mask: bool = False,
 ) -> str:
-    sections = [
-        "Analyze the image and output the segmentation label list now.",
-        f"Granularity: {GRANULARITY_DESC.get(granularity, GRANULARITY_DESC['medium'])}.",
-    ]
+    sections = ["Analyze the image and output the segmentation label list now."]
+    if not edited_mask_context:
+        sections.append(f"Granularity: {GRANULARITY_DESC.get(granularity, GRANULARITY_DESC['medium'])}.")
     if previous_labels:
         label_description = "Earlier Mask candidate labels" if edited_mask_context else "Previous label list (revise it)"
         sections.append(f"{label_description}: {previous_labels}")

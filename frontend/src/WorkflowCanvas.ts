@@ -903,6 +903,15 @@ export class WorkflowCanvas {
     }
     this.preview.parameters.append(this.inspector);
     let output = this.outputs.get(node.id);
+    // Older saved local merges have no chat marker yet. Start their own
+    // conversation when the node is reopened after an update.
+    if (node.kind === "imageMask" && output?.port === "image" && output.mask?.name === "edited-mask.png" && !output.maskChatContextId) {
+      output = { ...output, maskChatContextId: crypto.randomUUID(), maskChatBase: output.mask,
+        maskChatBaseLabels: output.maskLabels };
+      this.outputs.set(node.id, output);
+      this.rememberImage(node.id, output);
+      this.save();
+    }
     if ((node.kind === "image" || node.kind === "photo") && this.files.get(node.id)?.image) {
       output = { port: "image", image: this.files.get(node.id)!.image };
     } else if (node.kind === "project" && !output) {
@@ -945,7 +954,9 @@ export class WorkflowCanvas {
         return;
       }
       this.invalidate(node.id);
-      const edited = { ...output, mask: file, maskLabels: labels };
+      const edited = { ...output, mask: file, maskLabels: labels,
+        ...(source === "chat" ? {} : { maskChatContextId: crypto.randomUUID(), maskChatBase: file,
+          maskChatBaseLabels: labels }) };
       this.outputs.set(node.id, edited);
       this.rememberImage(node.id, edited);
       this.states.set(node.id, { phase: "success", message: source === "chat" ? "Mask 已通过对话更新" : "Mask 已合并" });
